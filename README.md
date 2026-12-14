@@ -120,7 +120,7 @@ for a production deployment.
 
 ### Prerequisites
 
-- **Python 3.11+** (developed and tested on 3.12) — check with `python3 --version`
+- **Python 3.11+** (developed and tested on 3.12) — check with `python3 --version` on macOS/Linux, or `python --version` on Windows (Windows usually has no `python3` command)
 - **Node.js 20+ and npm** (developed on Node 24) — check with `node --version`
 - **Git**
 - Or, for the container route: **Docker** with the Compose plugin
@@ -134,13 +134,31 @@ cd Loan-Simulator
 
 ### 2. Backend (terminal 1)
 
+macOS / Linux:
+
 ```bash
 cd backend
 python3 -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --port 8000
 ```
+
+Windows (Command Prompt) — note there is no `source` command and no
+`python3` on Windows; use `python` and the `Scripts` folder:
+
+```bat
+cd backend
+python -m venv .venv
+.venv\Scripts\activate.bat
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --port 8000
+```
+
+Windows (PowerShell): same, but activate with
+`.venv\Scripts\Activate.ps1`. If PowerShell blocks it with an execution
+policy error, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+in that window first, then activate again.
 
 The API is now at <http://localhost:8000>, interactive API docs at
 <http://localhost:8000/docs>, and a health check at
@@ -186,9 +204,15 @@ Stop with `Ctrl+C`, then `docker compose down`.
   actual address and restart the frontend after changing it; use
   `http://localhost:5173` (not a LAN IP or a different host) unless you extend
   the CORS allowlist.
-- **`pip install` fails / wrong Python:** activate the venv first
-  (`source .venv/bin/activate` — your prompt should show `(.venv)`), and
-  check `python --version` is 3.11+.
+- **`'source' is not recognized` (Windows):** `source` is a macOS/Linux
+  shell command. In Command Prompt run `.venv\Scripts\activate.bat`
+  instead (no `source` prefix); in PowerShell use
+  `.venv\Scripts\Activate.ps1`.
+- **`python3` not found (Windows):** use `python` instead — e.g.
+  `python -m venv .venv`. Check it with `python --version`.
+- **`pip install` fails / wrong Python:** activate the venv first (your
+  prompt should show `(.venv)`), use `python -m pip install ...` so pip
+  matches the active Python, and check `python --version` is 3.11+.
 - **Blank page after `npm run build`:** the build output in `frontend/dist/`
   must be served over HTTP (e.g. `npm run preview`), not opened as a
   `file://` page, and the backend must still be running for simulations.
@@ -197,7 +221,7 @@ Stop with `Ctrl+C`, then `docker compose down`.
 
 ```bash
 cd backend
-source .venv/bin/activate
+source .venv/bin/activate   # Windows cmd: .venv\Scripts\activate.bat
 python -m pytest -q
 ```
 
