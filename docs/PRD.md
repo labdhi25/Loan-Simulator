@@ -28,13 +28,21 @@ calculations; React is the interface and visualization layer only.
 
 ### 2.1 Interest calculation type
 Simple (default) or Compound.
-- **Simple:** interest accrues only on outstanding principal; unpaid interest
-  does not generate interest; no periodic capitalization — capitalization
-  only under specifically configured scenarios (insufficient payment,
-  forbearance end).
-- **Compound:** interest accrues on the interest-bearing balance including
-  previously capitalized interest; capitalization follows the selected
-  compounding frequency, first occurring on the first billing/due date.
+- **Daily accrual (both types):** interest accrues every calendar day
+  from the day after funding until payoff — not only on billing/payment
+  dates. Each day is its own Interest Accrual ledger row dated that day:
+  principal outstanding at the start of the day × APR × the selected
+  day-count convention's year fraction for that single day, rounded to
+  cents per day. Zero-fraction days (some 30/360 days) and forbearance
+  days produce no accrual row.
+- **Simple:** daily interest accrues only on outstanding principal; unpaid
+  interest does not generate interest; no periodic capitalization —
+  capitalization only under specifically configured scenarios
+  (insufficient payment, forbearance end).
+- **Compound:** daily interest accrues on the interest-bearing balance
+  including previously capitalized interest, accumulating as unpaid
+  interest until capitalization follows the selected compounding
+  frequency, first occurring on the first billing/due date.
 
 ### 2.2 Compounding frequency (compound only)
 Daily, Weekly, Bi-weekly, Monthly (default), Quarterly, Annually.
@@ -88,17 +96,19 @@ payments do not waive. Independent ledger event, following the event order.
 - **Funded date** — principal established.
 - **APR** > 0 and < 100%, decimals supported.
 - **Projected payoff term** (months) and **payment amount** are
-  interdependent: enter term + frequency → payment is calculated; enter
-  frequency + payment → term and payoff date are calculated; enter both →
-  the user-entered payment is authoritative and the final payment is
+  interdependent, with exactly two UI modes: calculate payment from term
+  (enter term + frequency → payment is calculated), or calculate term
+  from payment (enter frequency + payment → term and payoff date are
+  calculated). There is no "both entered" mode. The final payment is
   adjusted to the exact outstanding amount. The UI clearly distinguishes
   entered vs. calculated values.
 - **Payment frequency:** Weekly (every 7 days), Bi-weekly (every 14 days),
   Monthly, Semi-monthly (two user-selected days and two independently
   configurable amounts; duplicate days not permitted; month-end clamping;
   first payment date consistent with the semi-monthly schedule).
-- **First payment date** ≥ funded date; interest accrues from funding to
-  first payment; subsequent dates follow the frequency/calendar rules.
+- **First payment date** ≥ funded date; interest accrues daily from the
+  day after funding (including before the first payment); subsequent
+  payment dates follow the frequency/calendar rules.
 
 ## 4. Optional loan events (multiple instances, add/edit/remove)
 
@@ -134,9 +144,12 @@ and warnings out.
 - **Simple:** §2.1/§2.4 rules; capitalization only for insufficient payments
   (if elected) and forbearance end (if elected).
 - **Compound:** §2.1/§2.2 rules.
-- **Accrual** between consecutive relevant event dates using the selected
-  day-count, correct interest-bearing balance, suspended in forbearance,
-  principal and unpaid interest tracked separately.
+- **Daily accrual:** one accrual event per calendar day after funding
+  until payoff, using the selected day-count's single-day year fraction
+  on the principal outstanding at the start of the day, rounded to
+  cents per day; no accrual rows on forbearance days or zero-fraction
+  30/360 days; principal and unpaid interest tracked separately. Total
+  interest accrued equals the sum of the daily accrual rows.
 - **Allocation** per §2.5 on every payment.
 - **Events:** funding, accrual, capitalization, fee accrual, scheduled /
   missed / one-time payments, forbearance start/end, payoff — each its own
@@ -207,7 +220,8 @@ bi-weekly, monthly, and semi-monthly schedules with independent semi-monthly
 days/amounts; payment ⇄ term calculation; multiple missed months, one-time
 payments, and forbearance periods; missed fee once per month with one-time
 waiver aggregation; simple capitalization only under special-event rules;
-compound capitalization on frequency; accrual suspended in forbearance;
+compound capitalization on frequency; daily accrual rows on consecutive
+calendar days (none on forbearance days);
 every event an independent ledger entry with correct post-event balances;
 totals by category; actual payoff date/term; dashboard metrics and charts;
 CSV/Excel/PDF export; independently verified test cases; deterministic

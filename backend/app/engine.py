@@ -1,13 +1,18 @@
 """Loan simulation engine. Independent of FastAPI.
 
-All money math is Decimal, quantized to cents. Interest accrues between
-consecutive event dates on the principal balance outstanding during that
-period (the balance at the end of the previous event date), and is rounded
-to cents per accrual event.
+All money math is Decimal, quantized to cents. Interest accrues DAILY:
+every calendar day after the funded date, until payoff, gets its own
+"Interest Accrual" ledger row dated that day. A day's accrual is
+principal outstanding at the start of that day (end of the previous day,
+including previously capitalized interest) x APR/100 x the selected
+day-count convention's year fraction for that single day, rounded to
+cents per day. Days whose year fraction is zero (some 30/360 days)
+produce no row.
 
 Key conventions (also surfaced in the result `assumptions`):
-- Forbearance [start, end] is non-accruing for start..end inclusive;
-  accrual resumes the day after end. See daycount.accrual_fraction.
+- Forbearance [start, end] is non-accruing for start..end inclusive:
+  no accrual row is dated within the period, and daily accrual resumes
+  the day after end.
 - A scheduled payment is adjusted down to the total outstanding at the
   moment it is applied (final-payment adjustment); it never overpays.
   A one-time payment is applied in full; any excess over the outstanding
@@ -22,12 +27,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from pydantic import ValidationError
 
-from .daycount import accrual_fraction, add_months, months_between_ceil
+from .daycount import add_months, is_leap, months_between_ceil, year_fraction
 from .models import LoanConfig
 from .schedule import capitalization_dates, generate_schedule, semi_dates_for_month
 
@@ -274,7 +279,14 @@ def _run_simulation(
     semi_first_amount: Decimal | None,
     semi_second_amount: Decimal | None,
     horizon: date,
+    lightweight: bool = False,
 ) -> _Run:
+    """Chronological daily simulation.
+
+    `lightweight=True` skips ledger/chart/payment-history row building
+    (identical daily-accrual math and balances) for the term->payment
+    binary search, which runs the engine many times.
+    """
     run = _Run()
     funded = money(config.funded_amount)
     run.principal = funded
@@ -340,22 +352,32 @@ def _run_simulation(
         if period.end_date <= horizon:
             fb_end_by_date.setdefault(period.end_date, []).append(period)
 
-    event_dates = sorted(
-        {config.funded_date}
-        | set(scheduled_by_date)
-        | set(one_time_by_date)
-        | set(fb_start_by_date)
-        | set(fb_end_by_date)
-        | cap_dates
-    )
+    # Interest accrues daily, so every calendar day from funding through
+    # the horizon is processed (the loop breaks at payoff).
+    apr_rate = config.apr / Decimal(100)
+    # Single-day year fractions: constant for the actual/* conventions
+    # (actual/actual depends only on the previous day's year); 30/360
+    # varies by date and is computed per day.
+    _daily_fraction = {
+        "actual/365": Decimal(1) / Decimal(365),
+        "actual/360": Decimal(1) / Decimal(360),
+        "actual/365.25": Decimal(1) / Decimal("365.25"),
+    }.get(config.day_count)
+    fb_index = 0
 
     event_id = 0
-    prev_date: date | None = None
-
-    for current in event_dates:
+    current = config.funded_date
+    one_day = timedelta(days=1)
+    while current <= horizon:
         sequence = 0
-        principal_at_period_start = run.principal
+        principal_at_day_start = run.principal
         last_payment_today: Decimal | None = None
+        while fb_index < len(periods) and periods[fb_index].end_date < current:
+            fb_index += 1
+        in_forbearance = (
+            fb_index < len(periods)
+            and periods[fb_index].start_date <= current <= periods[fb_index].end_date
+        )
 
         def add_row(event_name, note, payment=ZERO, principal_applied=ZERO,
                     interest_applied=ZERO, fees_applied=ZERO, accrued=ZERO,
@@ -363,6 +385,8 @@ def _run_simulation(
             nonlocal event_id, sequence
             event_id += 1
             sequence += 1
+            if lightweight:
+                return
             run.ledger.append({
                 "event_id": event_id,
                 "date": current.isoformat(),
@@ -396,45 +420,59 @@ def _run_simulation(
                     )
             add_row("Interest Capitalization", note, capitalized=amount)
 
-        # Funding is always first on its date.
-        if current == config.funded_date:
-            add_row("Loan Funding",
-                    f"Loan funded: ${_num(funded):,.2f} at {_num(config.apr)}% APR.")
+        if not lightweight:
+            # Funding is always first on its date.
+            if current == config.funded_date:
+                add_row("Loan Funding",
+                        f"Loan funded: ${_num(funded):,.2f} at {_num(config.apr)}% APR.")
+            # Forbearance markers.
+            for period in fb_start_by_date.get(current, []):
+                add_row("Forbearance Start",
+                        f"Forbearance begins; no interest accrues from "
+                        f"{period.start_date.isoformat()} through "
+                        f"{period.end_date.isoformat()} inclusive.")
+            for period in fb_end_by_date.get(current, []):
+                note = "Forbearance ends; daily interest accrual resumes the following day."
+                if period.capitalize_at_end:
+                    note += (f" Unpaid interest (scope: {period.capitalization_scope}) "
+                             "is capitalized in the accrual step.")
+                add_row("Forbearance End", note)
 
-        # Forbearance markers.
-        for period in fb_start_by_date.get(current, []):
-            add_row("Forbearance Start",
-                    f"Forbearance begins; no interest accrues from "
-                    f"{period.start_date.isoformat()} through "
-                    f"{period.end_date.isoformat()} inclusive.")
-        for period in fb_end_by_date.get(current, []):
-            note = "Forbearance ends; interest accrual resumes the following day."
-            if period.capitalize_at_end:
-                note += (f" Unpaid interest (scope: {period.capitalization_scope}) "
-                         "is capitalized in the accrual step.")
-            add_row("Forbearance End", note)
-
-        # Accrual amount for (prev_date, current], on the principal that was
-        # outstanding during the period, regardless of posting order today.
+        # Daily accrual for `current`: year fraction of the single day
+        # (current - 1, current], on the principal outstanding at the start
+        # of the day, regardless of posting order today. No accrual on the
+        # funded date or on forbearance days; zero-fraction days (30/360)
+        # produce no row.
         accrual_amount = ZERO
-        if prev_date is not None and principal_at_period_start > 0:
-            fraction = accrual_fraction(prev_date, current, config.day_count, periods)
+        accrual_today = False
+        if current > config.funded_date and principal_at_day_start > 0 \
+                and not in_forbearance:
+            if _daily_fraction is not None:
+                fraction = _daily_fraction
+            elif config.day_count == "actual/actual":
+                fraction = Decimal(1) / Decimal(
+                    366 if is_leap((current - one_day).year) else 365)
+            else:  # 30/360
+                fraction = year_fraction(current - one_day, current, config.day_count)
             if fraction > 0:
-                accrual_amount = money(
-                    principal_at_period_start * config.apr / Decimal(100) * fraction
-                )
+                accrual_today = True
+                accrual_amount = money(principal_at_day_start * apr_rate * fraction)
 
         def accrual_category():
-            if accrual_amount > 0:
+            if accrual_today:
                 run.unpaid_interest += accrual_amount
                 run.total_interest_accrued += accrual_amount
-                add_row(
-                    "Interest Accrual",
-                    f"Interest accrued from {prev_date.isoformat()} to "
-                    f"{current.isoformat()} ({config.day_count}) on principal "
-                    f"${_num(principal_at_period_start):,.2f}.",
-                    accrued=accrual_amount,
-                )
+                if not lightweight:
+                    add_row(
+                        "Interest Accrual",
+                        f"Daily interest accrual for {current.isoformat()} "
+                        f"({config.day_count}) on principal "
+                        f"${_num(principal_at_day_start):,.2f}.",
+                        accrued=accrual_amount,
+                    )
+                else:
+                    # Keep event counting identical without building the row.
+                    add_row("Interest Accrual", "", accrued=accrual_amount)
             if current in cap_dates and run.unpaid_interest > 0:
                 capitalize(
                     run.unpaid_interest,
@@ -461,7 +499,7 @@ def _run_simulation(
                             note + " Nothing to capitalize.", capitalized=ZERO)
 
         def fee_category():
-            if current in waived_fee_dates:
+            if current in waived_fee_dates and not lightweight:
                 year, month = waived_fee_dates[current]
                 run.warnings.append(
                     f"Missed-payment fee for {month:02d}/{year} waived: one-time "
@@ -493,26 +531,31 @@ def _run_simulation(
             run.total_amount_paid += amount
             run.total_overpayment += over
             last_payment_today = amount
-            notes = [f"Allocated via {config.waterfall} waterfall."]
-            if scheduled_amount is not None and amount < scheduled_amount:
-                notes.append(
-                    f"Final payment adjusted down from "
-                    f"${_num(scheduled_amount):,.2f} to the exact outstanding "
-                    "balance."
-                )
-            if over > 0:
-                notes.append(
-                    f"Overpayment of ${_num(over):,.2f} exceeds the outstanding "
-                    "balance and is unapplied."
-                )
-                run.warnings.append(
-                    f"Overpayment of ${_num(over):,.2f} on "
-                    f"{current.isoformat()} exceeds the outstanding balance."
-                )
-            add_row(event_name, " ".join(notes), payment=amount,
-                    principal_applied=p_applied, interest_applied=i_applied,
-                    fees_applied=f_applied)
-            if amount > 0:
+            if lightweight:
+                add_row(event_name, "", payment=amount,
+                        principal_applied=p_applied, interest_applied=i_applied,
+                        fees_applied=f_applied)
+            else:
+                notes = [f"Allocated via {config.waterfall} waterfall."]
+                if scheduled_amount is not None and amount < scheduled_amount:
+                    notes.append(
+                        f"Final payment adjusted down from "
+                        f"${_num(scheduled_amount):,.2f} to the exact outstanding "
+                        "balance."
+                    )
+                if over > 0:
+                    notes.append(
+                        f"Overpayment of ${_num(over):,.2f} exceeds the outstanding "
+                        "balance and is unapplied."
+                    )
+                    run.warnings.append(
+                        f"Overpayment of ${_num(over):,.2f} on "
+                        f"{current.isoformat()} exceeds the outstanding balance."
+                    )
+                add_row(event_name, " ".join(notes), payment=amount,
+                        principal_applied=p_applied, interest_applied=i_applied,
+                        fees_applied=f_applied)
+            if amount > 0 and not lightweight:
                 run.payment_history.append({
                     "date": current.isoformat(),
                     "amount": _num(amount),
@@ -536,14 +579,17 @@ def _run_simulation(
         def payment_category():
             for entry in scheduled_by_date.get(current, []):
                 if entry.missed:
-                    note = (f"Scheduled payment of ${_num(entry.amount):,.2f} "
-                            "missed (missed month).")
-                    if current in fee_by_date:
-                        note += " A missed-payment fee is assessed this month."
-                    elif current in waived_fee_dates:
-                        note += (" Missed-payment fee waived by one-time "
-                                 "payment(s) this month.")
-                    add_row("Missed Payment", note, payment=ZERO)
+                    if lightweight:
+                        add_row("Missed Payment", "", payment=ZERO)
+                    else:
+                        note = (f"Scheduled payment of ${_num(entry.amount):,.2f} "
+                                "missed (missed month).")
+                        if current in fee_by_date:
+                            note += " A missed-payment fee is assessed this month."
+                        elif current in waived_fee_dates:
+                            note += (" Missed-payment fee waived by one-time "
+                                     "payment(s) this month.")
+                        add_row("Missed Payment", note, payment=ZERO)
                 else:
                     outstanding = run.total_outstanding
                     actual = min(entry.amount, outstanding) if outstanding > 0 else ZERO
@@ -567,30 +613,32 @@ def _run_simulation(
             run.payoff_date = current
             run.final_payment_amount = last_payment_today
             add_row("Loan Payoff",
+                    "" if lightweight else
                     "Principal, unpaid interest, and unpaid fees are all zero; "
                     "loan paid off.")
 
-        run.balance_over_time.append({
-            "date": current.isoformat(),
-            "principal": _num(run.principal),
-            "unpaid_interest": _num(run.unpaid_interest),
-            "unpaid_fees": _num(run.unpaid_fees),
-            "total": _num(run.total_outstanding),
-        })
-        run.interest_series.append({
-            "date": current.isoformat(),
-            "accrued_cumulative": _num(run.total_interest_accrued),
-            "paid_cumulative": _num(run.total_interest_paid),
-        })
+        if not lightweight:
+            run.balance_over_time.append({
+                "date": current.isoformat(),
+                "principal": _num(run.principal),
+                "unpaid_interest": _num(run.unpaid_interest),
+                "unpaid_fees": _num(run.unpaid_fees),
+                "total": _num(run.total_outstanding),
+            })
+            run.interest_series.append({
+                "date": current.isoformat(),
+                "accrued_cumulative": _num(run.total_interest_accrued),
+                "paid_cumulative": _num(run.total_interest_paid),
+            })
 
-        prev_date = current
         if run.paid_off:
             break
-        if len(run.ledger) >= EVENT_CAP:
+        if event_id >= EVENT_CAP:
             run.warnings.append(
                 f"Simulation stopped at the {EVENT_CAP:,}-event cap before payoff."
             )
             break
+        current += one_day
 
     return run
 
@@ -630,9 +678,11 @@ def _calculate_payment(config: LoanConfig) -> Decimal:
     def pays_off_by_target(cents: int) -> bool:
         amount = Decimal(cents) / Decimal(100)
         if semi:
-            run = _run_simulation(config, None, amount, amount, target)
+            run = _run_simulation(config, None, amount, amount, target,
+                                  lightweight=True)
         else:
-            run = _run_simulation(config, amount, None, None, target)
+            run = _run_simulation(config, amount, None, None, target,
+                                  lightweight=True)
         return run.paid_off and run.payoff_date is not None and run.payoff_date <= target
 
     if pays_off_by_target(1):
@@ -659,6 +709,18 @@ def _calculate_payment(config: LoanConfig) -> Decimal:
         else:
             lo = mid + 1
     return Decimal(lo) / Decimal(100)
+
+
+def _downsample(points: list[dict], max_points: int = 2000) -> list[dict]:
+    """Evenly thin a chart series to at most `max_points`, keeping the
+    first and last points. The ledger is never downsampled."""
+    if len(points) <= max_points:
+        return points
+    stride = math.ceil(len(points) / max_points)
+    sampled = points[::stride]
+    if sampled[-1] is not points[-1]:
+        sampled.append(points[-1])
+    return sampled
 
 
 # --------------------------------------------------------------------------
@@ -789,9 +851,9 @@ def simulate(config: LoanConfig) -> dict:
         "summary": summary,
         "ledger": run.ledger,
         "charts": {
-            "balance_over_time": run.balance_over_time,
+            "balance_over_time": _downsample(run.balance_over_time),
             "payment_history": run.payment_history,
-            "interest_accrued_vs_paid": run.interest_series,
+            "interest_accrued_vs_paid": _downsample(run.interest_series),
             "split": {
                 "principal": _num(run.total_principal_paid),
                 "interest": _num(run.total_interest_paid),
@@ -813,12 +875,16 @@ def simulate(config: LoanConfig) -> dict:
 
 def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> list[str]:
     assumptions = [
-        f"Day-count convention: {config.day_count}. Interest = principal x "
-        "APR/100 x year fraction between consecutive event dates, rounded to "
-        "cents per accrual event.",
-        "Interest for a period is computed on the principal outstanding during "
-        "that period (end of the previous event date), regardless of the "
-        "same-day posting order.",
+        f"Day-count convention: {config.day_count}. Interest accrues daily: "
+        "each calendar day after the funded date, until payoff, has its own "
+        "Interest Accrual ledger row dated that day, equal to principal x "
+        "APR/100 x the year fraction for that single day, rounded to cents "
+        "per day. Days with a zero year fraction (some 30/360 days) have no "
+        "accrual row.",
+        "A day's accrual is computed on the principal outstanding at the "
+        "start of that day (end of the previous day, including previously "
+        "capitalized interest), regardless of the same-day posting order; "
+        "a payment therefore reduces accrual from the following day.",
         f"Same-day event order {config.event_order}: "
         f"{EVENT_ORDER_DESCRIPTIONS[config.event_order]}. Interest accrual "
         "and capitalization are one category (accrual posts before "
@@ -836,8 +902,8 @@ def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> l
     ]
     if config.interest_type == "simple":
         assumptions.append(
-            "Simple interest accrues on principal only, with no periodic "
-            "capitalization."
+            "Simple interest accrues daily on principal only; daily accruals "
+            "accumulate as unpaid interest with no periodic capitalization."
         )
         if config.unpaid_interest_treatment == "capitalize":
             assumptions.append(
@@ -852,16 +918,19 @@ def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> l
             )
     else:
         assumptions.append(
-            f"Compound interest: all unpaid interest is capitalized "
-            f"{config.compounding_frequency}, first on the first payment/due "
+            f"Compound interest: interest accrues daily and all unpaid "
+            f"interest is capitalized {config.compounding_frequency}, first "
+            "on the first payment/due "
             "date and then at that frequency, including during missed-payment "
             "months and forbearance. Capitalized interest becomes principal "
             "and itself accrues interest."
         )
     if config.forbearance_periods:
         assumptions.append(
-            "Forbearance: no interest accrues from the start date through the "
-            "end date inclusive; accrual resumes the day after the end date. "
+            "Forbearance: no daily interest accrues on any day from the start "
+            "date through the end date inclusive (no accrual rows dated "
+            "within the period); daily accrual resumes the day after the end "
+            "date. "
             "Scheduled payments continue during forbearance unless the month "
             "is also a missed month."
         )

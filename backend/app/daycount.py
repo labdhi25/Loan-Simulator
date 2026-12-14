@@ -1,10 +1,11 @@
 """Day-count conventions and calendar helpers.
 
-Interest for an accrual period is::
+The engine accrues interest daily: for each calendar day `curr_date`
+after funding, interest is::
 
-    principal * apr/100 * year_fraction(prev_date, curr_date)
+    principal * apr/100 * year_fraction(curr_date - 1 day, curr_date)
 
-rounded to cents (ROUND_HALF_UP) per accrual event.
+rounded to cents (ROUND_HALF_UP) per day.
 
 Conventions
 -----------

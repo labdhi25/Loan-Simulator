@@ -18,7 +18,9 @@ transaction.
 Sample scenario used below: $25,000 funded Jan 1, 2026 at 8.99% APR, simple
 interest, Actual/365.25, monthly payments over a 60-month term, with a missed
 payment in August 2026 ($25 fee), a $1,000 one-time payment in June 2026, and
-a March–May 2026 forbearance period. Calculated payment: $497.97/month.
+a March–May 2026 forbearance period. Calculated payment: $497.97/month;
+total interest $5,355.23; payoff Jan 1, 2031. Interest accrues daily, so
+the ledger has 1,801 events, including 1,734 daily accrual rows.
 
 ![Configuration form: general interest settings, loan details, and payment/term calculation mode](docs/screenshots/configuration.svg)
 *Configuration — interest methodology, day-count, waterfall, event order, and
@@ -33,14 +35,22 @@ projected term, with the full breakdown below.*
 balance composition, interest accrued vs. paid, and projected vs. actual term.*
 
 ![Chronological event ledger with balances after every event](docs/screenshots/ledger.svg)
-*Event ledger — every accrual, payment, fee, and forbearance event as its own
-row, searchable and filterable, with balances after each event.*
+*Event ledger — daily interest accrual rows are hidden by default (toggle
+off, with the hidden count shown); turn on "Show daily interest accrual
+entries" to see every calendar day's accrual row alongside payment, fee,
+and forbearance events. Searchable and filterable, with balances after
+each event.*
 
 ## Features
 
+- **Daily interest accrual**: interest accrues every calendar day from the
+  day after funding until payoff, and each day is its own ledger row
+  (principal at start of day × APR × the day-count year fraction for that
+  single day, rounded to cents per day). No accrual on forbearance days.
 - **Simple and compound interest**, with compounding frequencies from daily to
   annually (first capitalization on the first billing/due date, continuing
-  through missed payments and forbearance).
+  through missed payments and forbearance). Daily accruals accumulate as
+  unpaid interest until capitalized.
 - **Five day-count conventions**: 30/360, Actual/365, Actual/360,
   Actual/Actual, and Actual/365.25 (default).
 - **Configurable payment allocation waterfalls** — all six orderings of
@@ -51,9 +61,9 @@ row, searchable and filterable, with balances after each event.*
 - **Payment frequencies**: weekly, bi-weekly, monthly, and semi-monthly
   (two independently configured days and amounts). Billing days are clamped
   to month end (e.g. the 31st becomes Feb 28/29).
-- **Payment amount ⇄ payoff term**: enter either one and the other is
-  calculated; enter both and the payment amount wins, with the final payment
-  adjusted to the exact outstanding balance.
+- **Payment amount ⇄ payoff term**: choose one of two modes — calculate
+  the payment from the term, or calculate the term from the payment. The
+  final payment is adjusted to the exact outstanding balance.
 - **Missed-payment months** (all scheduled payments that month are skipped
   and the schedule extends), with a **missed-payment fee assessed at most
   once per calendar month** and waived when aggregated one-time payments in
@@ -69,7 +79,12 @@ row, searchable and filterable, with balances after each event.*
 - **Dashboard** with summary metrics, six interactive charts (balance over
   time, principal/interest/fees split, payment history, balance composition,
   interest accrued vs. paid, projected vs. actual term), and a searchable,
-  paginated **event ledger** showing balances after every event.
+  paginated **event ledger** showing balances after every event. The ledger
+  table hides the daily interest accrual rows by default behind a
+  **"Show daily interest accrual entries"** toggle (off by default) — that
+  toggle is a table display filter only: interest always accrues daily in
+  the backend, and CSV/Excel/PDF exports always contain the complete
+  ledger including every daily accrual entry.
 - **Exports**: CSV, Excel, and PDF reports containing the loan parameters,
   configuration, assumptions, summary metrics, and the complete ledger.
 - **Deterministic**: identical inputs always produce identical results. A
@@ -225,7 +240,9 @@ source .venv/bin/activate   # Windows cmd: .venv\Scripts\activate.bat
 python -m pytest -q
 ```
 
-The suite covers day-count conventions, all six waterfalls and event orders,
+The suite covers daily accrual (consecutive-day rows, per-day amounts,
+30/360 zero-fraction days, forbearance days, totals as the sum of daily
+rows), day-count conventions, all six waterfalls and event orders,
 simple vs. compound capitalization (including during missed payments and
 forbearance), missed-fee once-per-month and waiver aggregation, one-time
 payments and overpayments, forbearance rules, all payment frequencies
@@ -255,9 +272,13 @@ hosted deployment is ever wanted.
 
 ## Key assumptions
 
-- Interest accrues between consecutive event dates on the outstanding
-  principal (which includes previously capitalized interest) and is rounded
-  to cents at each accrual event.
+- Interest accrues **daily**: every calendar day after the funded date,
+  until payoff, is an accrual event dated that day, computed on the
+  principal outstanding at the start of the day (including previously
+  capitalized interest) using the selected day-count convention's year
+  fraction for that single day, rounded to cents per day. Days with a
+  zero year fraction (some 30/360 days) and forbearance days have no
+  accrual row. A payment reduces accrual from the following day.
 - For compound loans, the first capitalization occurs on the first
   payment/due date; subsequent capitalizations follow the selected frequency.
 - Monthly payments fall on the billing day (clamped to month end) after the

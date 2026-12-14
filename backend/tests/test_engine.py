@@ -212,14 +212,12 @@ FORBEARANCE = [{"start_date": "2025-02-01", "end_date": "2025-03-01",
 def test_forbearance_no_accrual():
     result = run(projected_term_months=None, payment_amount=500,
                  forbearance_periods=FORBEARANCE)
-    # No accrual row on 2025-03-01 (period Feb 1 -> Mar 1 is all forbearance).
-    assert rows(result, "Interest Accrual", date="2025-03-01") == []
-    # Apr 1 accrual covers Mar 2 -> Apr 1 (30 days), not the full month.
-    april = rows(result, "Interest Accrual", date="2025-04-01")
-    assert april
-    principal_before = [r for r in result["ledger"] if r["date"] < "2025-04-01"][-1]
-    expected = principal_before["principal_balance"] * 0.0899 * 30 / 365.25
-    assert april[0]["interest_accrued"] == pytest.approx(expected, abs=0.02)
+    accrual_dates = [r["date"] for r in rows(result, "Interest Accrual")]
+    # No daily accrual row dated within Feb 1..Mar 1 inclusive.
+    assert not [d for d in accrual_dates if "2025-02-01" <= d <= "2025-03-01"]
+    # Daily accrual runs up to Jan 31 and resumes Mar 2.
+    assert "2025-01-31" in accrual_dates
+    assert "2025-03-02" in accrual_dates
     assert rows(result, "Forbearance Start", date="2025-02-01")
     assert rows(result, "Forbearance End", date="2025-03-01")
 
@@ -472,3 +470,87 @@ def test_validation_misc():
     errors, warnings = validate_config(config)
     assert not errors
     assert any("Duplicate" in w for w in warnings)
+
+
+# ------------------------------------------------------------- daily accrual
+
+def test_daily_accrual_on_non_billing_dates():
+    result = run(projected_term_months=None, payment_amount=500)
+    accruals = rows(result, "Interest Accrual")
+    dates = [r["date"] for r in accruals]
+    # Every calendar day from the day after funding, consecutively --
+    # not just billing/payment dates (which are the 1st of each month).
+    assert dates[:5] == ["2025-01-02", "2025-01-03", "2025-01-04",
+                         "2025-01-05", "2025-01-06"]
+    assert "2025-01-15" in dates and "2025-02-14" in dates
+    from datetime import date, timedelta
+    parsed = [date.fromisoformat(d) for d in dates]
+    assert all(b - a == timedelta(days=1) for a, b in zip(parsed, parsed[1:]))
+    # Last accrual is on the payoff date; none after it.
+    assert dates[-1] == result["summary"]["actual_payoff_date"]
+
+
+def test_daily_accrual_amount_matches_formula():
+    result = run(projected_term_months=None, payment_amount=500)
+    first = rows(result, "Interest Accrual")[0]
+    # $25,000 x 8.99% x 1/365.25 = $6.1529... -> $6.15 rounded to cents.
+    assert first["date"] == "2025-01-02"
+    assert first["interest_accrued"] == pytest.approx(6.15)
+    # A later day: principal at start of day is the previous row's
+    # principal balance; amount = principal x APR x 1/365.25, cents.
+    ledger = result["ledger"]
+    idx = next(i for i, r in enumerate(ledger)
+               if r["event_name"] == "Interest Accrual" and r["date"] == "2025-03-15")
+    principal_start = ledger[idx - 1]["principal_balance"]
+    expected = round(principal_start * 0.0899 / 365.25 + 1e-9, 2)
+    assert ledger[idx]["interest_accrued"] == pytest.approx(expected, abs=0.01)
+
+
+def test_daily_accrual_30_360_zero_fraction_day_has_no_row():
+    result = run(day_count="30/360", projected_term_months=None,
+                 payment_amount=500)
+    dates = [r["date"] for r in rows(result, "Interest Accrual")]
+    # 30/360: Jan 30 -> Jan 31 has a zero year fraction, so no row dated
+    # Jan 31; Jan 31 -> Feb 1 counts one day, so Feb 1 has a row.
+    assert "2025-01-30" in dates
+    assert "2025-01-31" not in dates
+    assert "2025-02-01" in dates
+    feb1 = rows(result, "Interest Accrual", date="2025-02-01")[0]
+    assert feb1["interest_accrued"] == pytest.approx(
+        round(25000 * 0.0899 / 360, 2), abs=0.01)
+
+
+def test_total_interest_equals_sum_of_daily_accrual_rows():
+    result = run(
+        interest_type="compound", compounding_frequency="monthly",
+        projected_term_months=None, payment_amount=450, missed_payment_fee=25,
+        missed_months=[{"month": 4, "year": 2025}],
+        one_time_payments=[{"date": "2025-06-15", "amount": 1000}],
+        forbearance_periods=[{"start_date": "2025-08-01",
+                              "end_date": "2025-08-31",
+                              "capitalize_at_end": True,
+                              "capitalization_scope": "all"}],
+    )
+    accruals = rows(result, "Interest Accrual")
+    assert sum(r["interest_accrued"] for r in accruals) == pytest.approx(
+        result["summary"]["total_interest_accrued"], abs=0.02)
+    # No accrual rows dated within the forbearance period.
+    assert not [r for r in accruals if "2025-08-01" <= r["date"] <= "2025-08-31"]
+    # Ledger reconciliation still holds with daily rows.
+    s = result["summary"]
+    assert s["total_interest_accrued"] == pytest.approx(
+        s["total_interest_paid"] + s["total_interest_capitalized"]
+        + s["remaining_unpaid_interest"], abs=0.02)
+    for row in result["ledger"]:
+        assert row["total_balance"] == pytest.approx(
+            row["principal_balance"] + row["unpaid_interest"]
+            + row["unpaid_fees"], abs=0.011)
+
+
+def test_chart_series_downsampled_but_ledger_complete():
+    from app.engine import _downsample
+    points = [{"date": str(i)} for i in range(5000)]
+    sampled = _downsample(points)
+    assert len(sampled) <= 2001
+    assert sampled[0] is points[0] and sampled[-1] is points[-1]
+    assert _downsample(points[:100]) == points[:100]

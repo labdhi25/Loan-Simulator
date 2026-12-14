@@ -76,11 +76,15 @@ def test_add_months_clamps_without_drift():
 
 
 def test_engine_interest_known_value():
-    # $36,500 at 10% actual/365 for 30 days = $300.00 exactly.
+    # Daily accrual: $36,500 at 10% actual/365 accrues $10.00 per day;
+    # Jan 2..Jan 31 is 30 daily rows totalling $300.00 exactly.
     from conftest import run, rows
     result = run(funded_amount=36500, apr=10, day_count="actual/365",
                  first_payment_date="2025-01-31", billing_day=28,
                  projected_term_months=None, payment_amount=1000)
-    accrual = rows(result, "Interest Accrual")[0]
-    assert accrual["date"] == "2025-01-31"
-    assert accrual["interest_accrued"] == pytest.approx(300.00)
+    accruals = [r for r in rows(result, "Interest Accrual")
+                if r["date"] <= "2025-01-31"]
+    assert accruals[0]["date"] == "2025-01-02"
+    assert all(r["interest_accrued"] == pytest.approx(10.00) for r in accruals)
+    assert len(accruals) == 30
+    assert sum(r["interest_accrued"] for r in accruals) == pytest.approx(300.00)

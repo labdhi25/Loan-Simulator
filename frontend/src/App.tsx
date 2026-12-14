@@ -9,7 +9,7 @@ import type {
   PaymentFrequency, SimulationResult, UnpaidInterestTreatment, ValidateResult, Waterfall,
 } from './types';
 
-type Mode = 'payment_from_term' | 'term_from_payment' | 'both';
+type Mode = 'payment_from_term' | 'term_from_payment';
 
 interface MissedForm { month: string; year: string }
 interface OneTimeForm { date: string; amount: string }
@@ -388,7 +388,6 @@ export default function App() {
             {([
               ['payment_from_term', 'Calculate payment from term'],
               ['term_from_payment', 'Calculate term from payment'],
-              ['both', 'Both entered (payment wins)'],
             ] as Array<[Mode, string]>).map(([v, label]) => (
               <label key={v} className="radio-label">
                 <input type="radio" name="mode" value={v} checked={form.mode === v}
@@ -397,12 +396,6 @@ export default function App() {
               </label>
             ))}
           </div>
-          {form.mode === 'both' && (
-            <p className="muted">
-              Both values are sent; the payment amount is authoritative and the term is
-              treated as the projection.
-            </p>
-          )}
           <div className="grid">
             {form.mode === 'term_from_payment' ? (
               <label htmlFor="calc_term">Projected term (months)

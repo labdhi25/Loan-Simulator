@@ -17,6 +17,15 @@ export default function Ledger({ ledger }: { ledger: LedgerEvent[] }) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all');
   const [page, setPage] = useState(1);
+  // Daily interest accrual rows are hidden by default; this is a display
+  // filter only -- the backend always accrues daily and exports always
+  // contain the complete ledger.
+  const [showDailyAccrual, setShowDailyAccrual] = useState(false);
+
+  const dailyAccrualCount = useMemo(
+    () => ledger.filter((e) => e.event_name === 'Interest Accrual').length,
+    [ledger],
+  );
 
   const eventTypes = useMemo(
     () => Array.from(new Set(ledger.map((e) => e.event_name))).sort(),
@@ -25,6 +34,7 @@ export default function Ledger({ ledger }: { ledger: LedgerEvent[] }) {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return ledger.filter((e) => {
+      if (!showDailyAccrual && e.event_name === 'Interest Accrual') return false;
       if (filter !== 'all' && e.event_name !== filter) return false;
       if (!q) return true;
       return e.event_name.toLowerCase().includes(q)
@@ -32,10 +42,10 @@ export default function Ledger({ ledger }: { ledger: LedgerEvent[] }) {
         || fmtDate(e.date).toLowerCase().includes(q)
         || (e.note ?? '').toLowerCase().includes(q);
     });
-  }, [ledger, search, filter]);
+  }, [ledger, search, filter, showDailyAccrual]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  useEffect(() => { setPage(1); }, [search, filter, ledger]);
+  useEffect(() => { setPage(1); }, [search, filter, ledger, showDailyAccrual]);
   const safePage = Math.min(page, pageCount);
   const pageRows = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
@@ -58,12 +68,34 @@ export default function Ledger({ ledger }: { ledger: LedgerEvent[] }) {
         </label>
         <label>
           Event type
-          <select value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <select value={filter} onChange={(e) => {
+            setFilter(e.target.value);
+            // Filtering to daily accrual rows implies showing them.
+            if (e.target.value === 'Interest Accrual') setShowDailyAccrual(true);
+          }}>
             <option value="all">All events</option>
             {eventTypes.map((t) => <option key={t} value={t}>{t}</option>)}
           </select>
         </label>
-        <span className="muted">{filtered.length} of {ledger.length} events</span>
+        <label className="radio-label ledger-toggle">
+          <input
+            type="checkbox"
+            checked={showDailyAccrual}
+            onChange={(e) => {
+              setShowDailyAccrual(e.target.checked);
+              if (!e.target.checked && filter === 'Interest Accrual') {
+                setFilter('all');
+              }
+            }}
+          />
+          Show daily interest accrual entries
+        </label>
+        <span className="muted">
+          {filtered.length} of {ledger.length} events
+          {!showDailyAccrual && dailyAccrualCount > 0
+            ? ` (${dailyAccrualCount} daily interest accrual entries hidden)`
+            : ''}
+        </span>
       </div>
       <div className="table-wrap ledger-wrap">
         <table className="ledger-table">

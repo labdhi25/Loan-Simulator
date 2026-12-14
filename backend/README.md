@@ -1,7 +1,8 @@
 # Loan Simulator — Backend
 
 Python 3.12, FastAPI, Pydantic v2, Decimal money math. All financial
-calculations live here (`app/engine.py`, with `app/daycount.py` and
+calculations live here (`app/engine.py` — interest accrues daily, one
+ledger row per calendar day — with `app/daycount.py` and
 `app/schedule.py`); `app/main.py` is a thin HTTP layer and
 `app/exporters.py` renders CSV/XLSX/PDF exports.
 
