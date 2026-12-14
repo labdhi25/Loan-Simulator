@@ -1,0 +1,904 @@
+"""Loan simulation engine. Independent of FastAPI.
+
+All money math is Decimal, quantized to cents. Interest accrues between
+consecutive event dates on the principal balance outstanding during that
+period (the balance at the end of the previous event date), and is rounded
+to cents per accrual event.
+
+Key conventions (also surfaced in the result `assumptions`):
+- Forbearance [start, end] is non-accruing for start..end inclusive;
+  accrual resumes the day after end. See daycount.accrual_fraction.
+- A scheduled payment is adjusted down to the total outstanding at the
+  moment it is applied (final-payment adjustment); it never overpays.
+  A one-time payment is applied in full; any excess over the outstanding
+  balance is tracked as overpayment.
+- `total_amount_paid` is every dollar actually paid (scheduled adjusted
+  amounts + one-time amounts), i.e. applied principal+interest+fees plus
+  overpayment.
+- Payoff is checked after all of a date's events are processed.
+- Horizon: 50 years from the funded date, plus a ledger event cap.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+
+from pydantic import ValidationError
+
+from .daycount import accrual_fraction, add_months, months_between_ceil
+from .models import LoanConfig
+from .schedule import capitalization_dates, generate_schedule, semi_dates_for_month
+
+CENT = Decimal("0.01")
+ZERO = Decimal("0.00")
+HORIZON_MONTHS = 600  # 50 years
+EVENT_CAP = 100_000
+
+EVENT_ORDERS: dict[int, list[str]] = {
+    1: ["accrual", "fee", "payment"],
+    2: ["accrual", "payment", "fee"],
+    3: ["fee", "accrual", "payment"],
+    4: ["fee", "payment", "accrual"],
+    5: ["payment", "accrual", "fee"],
+    6: ["payment", "fee", "accrual"],
+}
+
+EVENT_ORDER_DESCRIPTIONS = {
+    1: "interest accrual/capitalization, then fee accrual, then payment",
+    2: "interest accrual/capitalization, then payment, then fee accrual",
+    3: "fee accrual, then interest accrual/capitalization, then payment",
+    4: "fee accrual, then payment, then interest accrual/capitalization",
+    5: "payment, then interest accrual/capitalization, then fee accrual",
+    6: "payment, then fee accrual, then interest accrual/capitalization",
+}
+
+
+def money(value: Decimal) -> Decimal:
+    return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _num(value: Decimal) -> float:
+    """Decimal money -> JSON number rounded to 2dp (no -0.0)."""
+    result = float(money(value))
+    return 0.0 if result == 0 else result
+
+
+# --------------------------------------------------------------------------
+# Validation
+# --------------------------------------------------------------------------
+
+def parse_config(data) -> tuple[LoanConfig | None, list[str]]:
+    """Parse raw JSON into a LoanConfig, returning error strings."""
+    if not isinstance(data, dict):
+        return None, ["Request body must be a JSON object (LoanConfig)."]
+    try:
+        return LoanConfig.model_validate(data), []
+    except ValidationError as exc:
+        errors = []
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err["loc"]) or "body"
+            errors.append(f"{loc}: {err['msg']}")
+        return None, errors
+
+
+def validate_config(config: LoanConfig) -> tuple[list[str], list[str]]:
+    """Semantic validation beyond field constraints. Returns (errors, warnings)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if config.first_payment_date < config.funded_date:
+        errors.append("first_payment_date must be on or after funded_date.")
+
+    if config.interest_type == "compound":
+        if config.compounding_frequency is None:
+            errors.append(
+                "compounding_frequency is required when interest_type is 'compound'."
+            )
+        if config.unpaid_interest_treatment != "keep_outstanding":
+            warnings.append(
+                "unpaid_interest_treatment only applies to simple interest and "
+                "is ignored for compound interest."
+            )
+    elif config.compounding_frequency not in (None, "monthly"):
+        warnings.append(
+            "compounding_frequency only applies to compound interest and is "
+            "ignored for simple interest."
+        )
+
+    semi = config.payment_frequency == "semi_monthly"
+    if semi:
+        if config.semi_first_day is None or config.semi_second_day is None:
+            errors.append(
+                "semi_first_day and semi_second_day are required for "
+                "semi_monthly payments."
+            )
+        elif config.semi_first_day == config.semi_second_day:
+            errors.append("semi_first_day and semi_second_day must differ.")
+        else:
+            clamped = semi_dates_for_month(
+                config, config.first_payment_date.year, config.first_payment_date.month
+            )
+            if config.first_payment_date not in clamped:
+                errors.append(
+                    "first_payment_date must match one of the clamped semi-monthly "
+                    f"due dates in its month ({', '.join(d.isoformat() for d in clamped)})."
+                )
+        amounts_given = [config.semi_first_amount is not None,
+                         config.semi_second_amount is not None]
+        if any(amounts_given) and not all(amounts_given):
+            errors.append(
+                "semi_first_amount and semi_second_amount must be provided "
+                "together (both or neither)."
+            )
+        if not any(amounts_given) and config.projected_term_months is None:
+            errors.append(
+                "Provide semi_first_amount and semi_second_amount, or a "
+                "projected_term_months from which they can be calculated."
+            )
+        if config.payment_amount is not None:
+            warnings.append(
+                "payment_amount is not used for semi_monthly payments and is ignored."
+            )
+    else:
+        if config.payment_amount is None and config.projected_term_months is None:
+            errors.append(
+                "Provide payment_amount, or a projected_term_months from which "
+                "the payment can be calculated."
+            )
+        if any(v is not None for v in (
+            config.semi_first_day, config.semi_second_day,
+            config.semi_first_amount, config.semi_second_amount,
+        )):
+            warnings.append(
+                "Semi-monthly fields only apply to semi_monthly payments and "
+                "are ignored."
+            )
+
+    if config.projected_term_months is not None:
+        target = add_months(config.funded_date, config.projected_term_months)
+        if target < config.first_payment_date:
+            errors.append(
+                "projected_term_months ends before first_payment_date; the loan "
+                "cannot be repaid before the first payment is due."
+            )
+
+    for payment in config.one_time_payments:
+        if payment.date < config.funded_date:
+            errors.append(
+                f"One-time payment on {payment.date.isoformat()} is before "
+                "funded_date."
+            )
+
+    periods = sorted(config.forbearance_periods, key=lambda p: p.start_date)
+    for period in periods:
+        if period.end_date < period.start_date:
+            errors.append(
+                f"Forbearance end_date {period.end_date.isoformat()} is before "
+                f"its start_date {period.start_date.isoformat()}."
+            )
+        if period.start_date < config.funded_date:
+            errors.append(
+                f"Forbearance starting {period.start_date.isoformat()} begins "
+                "before funded_date."
+            )
+    for prev, curr in zip(periods, periods[1:]):
+        if curr.start_date <= prev.end_date:
+            errors.append(
+                "Forbearance periods overlap: "
+                f"{prev.start_date.isoformat()}..{prev.end_date.isoformat()} and "
+                f"{curr.start_date.isoformat()}..{curr.end_date.isoformat()}."
+            )
+
+    seen: set[tuple[int, int]] = set()
+    for missed in config.missed_months:
+        key = (missed.year, missed.month)
+        if key in seen:
+            warnings.append(
+                f"Duplicate missed month {missed.month:02d}/{missed.year} "
+                "was de-duplicated."
+            )
+        seen.add(key)
+        if (missed.year, missed.month) < (config.funded_date.year, config.funded_date.month):
+            warnings.append(
+                f"Missed month {missed.month:02d}/{missed.year} is before the "
+                "funded date and has no effect."
+            )
+
+    return errors, warnings
+
+
+# --------------------------------------------------------------------------
+# Waterfall allocation (pure, unit-tested directly)
+# --------------------------------------------------------------------------
+
+def allocate_payment(
+    principal: Decimal,
+    unpaid_interest: Decimal,
+    unpaid_fees: Decimal,
+    amount: Decimal,
+    waterfall: str,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Allocate `amount` in waterfall order.
+
+    Returns (principal_applied, interest_applied, fees_applied, overpayment).
+    Each category is capped at its balance; the excess is overpayment.
+    """
+    balances = {"P": principal, "I": unpaid_interest, "F": unpaid_fees}
+    applied = {"P": ZERO, "I": ZERO, "F": ZERO}
+    remaining = amount
+    for letter in waterfall.split("-"):
+        take = min(remaining, balances[letter])
+        if take < 0:
+            take = ZERO
+        applied[letter] = take
+        remaining -= take
+    return applied["P"], applied["I"], applied["F"], remaining
+
+
+# --------------------------------------------------------------------------
+# Core simulation run
+# --------------------------------------------------------------------------
+
+@dataclass
+class _Run:
+    ledger: list[dict] = field(default_factory=list)
+    payment_history: list[dict] = field(default_factory=list)
+    balance_over_time: list[dict] = field(default_factory=list)
+    interest_series: list[dict] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    paid_off: bool = False
+    payoff_date: date | None = None
+    final_payment_amount: Decimal | None = None
+    principal: Decimal = ZERO
+    unpaid_interest: Decimal = ZERO
+    unpaid_fees: Decimal = ZERO
+    total_principal_paid: Decimal = ZERO
+    total_interest_paid: Decimal = ZERO
+    total_fees_paid: Decimal = ZERO
+    total_amount_paid: Decimal = ZERO
+    total_interest_accrued: Decimal = ZERO
+    total_interest_capitalized: Decimal = ZERO
+    total_fees_accrued: Decimal = ZERO
+    total_overpayment: Decimal = ZERO
+
+    @property
+    def total_outstanding(self) -> Decimal:
+        return self.principal + self.unpaid_interest + self.unpaid_fees
+
+
+def _run_simulation(
+    config: LoanConfig,
+    payment_amount: Decimal | None,
+    semi_first_amount: Decimal | None,
+    semi_second_amount: Decimal | None,
+    horizon: date,
+) -> _Run:
+    run = _Run()
+    funded = money(config.funded_amount)
+    run.principal = funded
+    fee_amount = money(config.missed_payment_fee)
+
+    schedule_warnings: list[str] = []
+    schedule = generate_schedule(
+        config, payment_amount, semi_first_amount, semi_second_amount,
+        horizon, schedule_warnings,
+    )
+    run.warnings.extend(schedule_warnings)
+
+    one_times = sorted(
+        (p for p in config.one_time_payments if p.date <= horizon),
+        key=lambda p: p.date,
+    )
+    if len(one_times) < len(config.one_time_payments):
+        run.warnings.append(
+            "One-time payment(s) beyond the 50-year simulation horizon were ignored."
+        )
+    cap_dates = set(capitalization_dates(config, horizon))
+    periods = sorted(config.forbearance_periods, key=lambda p: p.start_date)
+    # Interest accrued *during* each forbearance period. Accrual is excluded
+    # during forbearance, so this normally stays zero; it is tracked so the
+    # "during" capitalization scope has a defined amount.
+    accrued_during: dict[int, Decimal] = {id(p): ZERO for p in periods}
+
+    # --- missed-payment fee determination, per calendar month -------------
+    scheduled_by_month: dict[tuple[int, int], list] = {}
+    for entry in schedule:
+        scheduled_by_month.setdefault((entry.date.year, entry.date.month), []).append(entry)
+    one_time_by_month: dict[tuple[int, int], Decimal] = {}
+    for payment in config.one_time_payments:
+        key = (payment.date.year, payment.date.month)
+        one_time_by_month[key] = one_time_by_month.get(key, ZERO) + money(payment.amount)
+
+    fee_by_date: dict[date, Decimal] = {}
+    waived_fee_dates: dict[date, tuple[int, int]] = {}
+    for (year, month), entries in scheduled_by_month.items():
+        missed_entries = [e for e in entries if e.missed]
+        if not missed_entries or fee_amount <= 0:
+            continue
+        first_missed = min(e.date for e in missed_entries)
+        scheduled_obligation = sum((e.amount for e in entries), ZERO)
+        one_time_total = one_time_by_month.get((year, month), ZERO)
+        if one_time_total >= scheduled_obligation:
+            waived_fee_dates[first_missed] = (year, month)
+        else:
+            fee_by_date[first_missed] = fee_amount
+
+    # --- assemble event dates ---------------------------------------------
+    scheduled_by_date: dict[date, list] = {}
+    for entry in schedule:
+        scheduled_by_date.setdefault(entry.date, []).append(entry)
+    one_time_by_date: dict[date, list] = {}
+    for payment in one_times:
+        one_time_by_date.setdefault(payment.date, []).append(payment)
+    fb_start_by_date: dict[date, list] = {}
+    fb_end_by_date: dict[date, list] = {}
+    for period in periods:
+        if period.start_date <= horizon:
+            fb_start_by_date.setdefault(period.start_date, []).append(period)
+        if period.end_date <= horizon:
+            fb_end_by_date.setdefault(period.end_date, []).append(period)
+
+    event_dates = sorted(
+        {config.funded_date}
+        | set(scheduled_by_date)
+        | set(one_time_by_date)
+        | set(fb_start_by_date)
+        | set(fb_end_by_date)
+        | cap_dates
+    )
+
+    event_id = 0
+    prev_date: date | None = None
+
+    for current in event_dates:
+        sequence = 0
+        principal_at_period_start = run.principal
+        last_payment_today: Decimal | None = None
+
+        def add_row(event_name, note, payment=ZERO, principal_applied=ZERO,
+                    interest_applied=ZERO, fees_applied=ZERO, accrued=ZERO,
+                    fee_accrued=ZERO, capitalized=ZERO):
+            nonlocal event_id, sequence
+            event_id += 1
+            sequence += 1
+            run.ledger.append({
+                "event_id": event_id,
+                "date": current.isoformat(),
+                "sequence": sequence,
+                "event_name": event_name,
+                "payment_amount": _num(payment),
+                "principal_applied": _num(principal_applied),
+                "interest_applied": _num(interest_applied),
+                "fees_applied": _num(fees_applied),
+                "interest_accrued": _num(accrued),
+                "fee_accrued": _num(fee_accrued),
+                "interest_capitalized": _num(capitalized),
+                "principal_balance": _num(run.principal),
+                "unpaid_interest": _num(run.unpaid_interest),
+                "unpaid_fees": _num(run.unpaid_fees),
+                "total_balance": _num(run.total_outstanding),
+                "note": note,
+            })
+
+        def capitalize(amount: Decimal, note: str):
+            amount = money(min(amount, run.unpaid_interest))
+            if amount <= 0:
+                return
+            run.unpaid_interest -= amount
+            run.principal += amount
+            run.total_interest_capitalized += amount
+            for period in periods:
+                if accrued_during[id(period)] > 0:
+                    accrued_during[id(period)] = max(
+                        ZERO, accrued_during[id(period)] - amount
+                    )
+            add_row("Interest Capitalization", note, capitalized=amount)
+
+        # Funding is always first on its date.
+        if current == config.funded_date:
+            add_row("Loan Funding",
+                    f"Loan funded: ${_num(funded):,.2f} at {_num(config.apr)}% APR.")
+
+        # Forbearance markers.
+        for period in fb_start_by_date.get(current, []):
+            add_row("Forbearance Start",
+                    f"Forbearance begins; no interest accrues from "
+                    f"{period.start_date.isoformat()} through "
+                    f"{period.end_date.isoformat()} inclusive.")
+        for period in fb_end_by_date.get(current, []):
+            note = "Forbearance ends; interest accrual resumes the following day."
+            if period.capitalize_at_end:
+                note += (f" Unpaid interest (scope: {period.capitalization_scope}) "
+                         "is capitalized in the accrual step.")
+            add_row("Forbearance End", note)
+
+        # Accrual amount for (prev_date, current], on the principal that was
+        # outstanding during the period, regardless of posting order today.
+        accrual_amount = ZERO
+        if prev_date is not None and principal_at_period_start > 0:
+            fraction = accrual_fraction(prev_date, current, config.day_count, periods)
+            if fraction > 0:
+                accrual_amount = money(
+                    principal_at_period_start * config.apr / Decimal(100) * fraction
+                )
+
+        def accrual_category():
+            if accrual_amount > 0:
+                run.unpaid_interest += accrual_amount
+                run.total_interest_accrued += accrual_amount
+                add_row(
+                    "Interest Accrual",
+                    f"Interest accrued from {prev_date.isoformat()} to "
+                    f"{current.isoformat()} ({config.day_count}) on principal "
+                    f"${_num(principal_at_period_start):,.2f}.",
+                    accrued=accrual_amount,
+                )
+            if current in cap_dates and run.unpaid_interest > 0:
+                capitalize(
+                    run.unpaid_interest,
+                    f"Compound interest capitalization "
+                    f"({config.compounding_frequency}); all unpaid interest "
+                    "added to principal.",
+                )
+            for period in fb_end_by_date.get(current, []):
+                if not period.capitalize_at_end:
+                    continue
+                if period.capitalization_scope == "all":
+                    amount = run.unpaid_interest
+                    note = ("Forbearance-end capitalization of all outstanding "
+                            "unpaid interest.")
+                else:
+                    amount = min(run.unpaid_interest, accrued_during[id(period)])
+                    note = ("Forbearance-end capitalization of interest accrued "
+                            "during the forbearance period (no interest accrues "
+                            "during forbearance, so this is normally $0.00).")
+                if amount > 0:
+                    capitalize(amount, note)
+                else:
+                    add_row("Interest Capitalization",
+                            note + " Nothing to capitalize.", capitalized=ZERO)
+
+        def fee_category():
+            if current in waived_fee_dates:
+                year, month = waived_fee_dates[current]
+                run.warnings.append(
+                    f"Missed-payment fee for {month:02d}/{year} waived: one-time "
+                    "payments that month covered the scheduled obligation."
+                )
+            amount = fee_by_date.get(current)
+            if amount:
+                run.unpaid_fees += amount
+                run.total_fees_accrued += amount
+                add_row("Fee Accrual",
+                        "Missed-payment fee assessed (once for this calendar "
+                        "month, on the first missed payment date).",
+                        fee_accrued=amount)
+
+        def apply_payment(amount: Decimal, event_name: str, kind: str,
+                          scheduled_amount: Decimal | None = None):
+            nonlocal last_payment_today
+            unpaid_interest_before = run.unpaid_interest
+            p_applied, i_applied, f_applied, over = allocate_payment(
+                run.principal, run.unpaid_interest, run.unpaid_fees,
+                amount, config.waterfall,
+            )
+            run.principal -= p_applied
+            run.unpaid_interest -= i_applied
+            run.unpaid_fees -= f_applied
+            run.total_principal_paid += p_applied
+            run.total_interest_paid += i_applied
+            run.total_fees_paid += f_applied
+            run.total_amount_paid += amount
+            run.total_overpayment += over
+            last_payment_today = amount
+            notes = [f"Allocated via {config.waterfall} waterfall."]
+            if scheduled_amount is not None and amount < scheduled_amount:
+                notes.append(
+                    f"Final payment adjusted down from "
+                    f"${_num(scheduled_amount):,.2f} to the exact outstanding "
+                    "balance."
+                )
+            if over > 0:
+                notes.append(
+                    f"Overpayment of ${_num(over):,.2f} exceeds the outstanding "
+                    "balance and is unapplied."
+                )
+                run.warnings.append(
+                    f"Overpayment of ${_num(over):,.2f} on "
+                    f"{current.isoformat()} exceeds the outstanding balance."
+                )
+            add_row(event_name, " ".join(notes), payment=amount,
+                    principal_applied=p_applied, interest_applied=i_applied,
+                    fees_applied=f_applied)
+            if amount > 0:
+                run.payment_history.append({
+                    "date": current.isoformat(),
+                    "amount": _num(amount),
+                    "type": kind,
+                })
+            # Simple interest: an insufficient payment (less than the unpaid
+            # interest outstanding before it) capitalizes the remaining
+            # unpaid interest after the payment, if so elected.
+            if (
+                config.interest_type == "simple"
+                and config.unpaid_interest_treatment == "capitalize"
+                and ZERO < amount < unpaid_interest_before
+                and run.unpaid_interest > 0
+            ):
+                capitalize(
+                    run.unpaid_interest,
+                    "Insufficient payment (less than unpaid interest before the "
+                    "payment); remaining unpaid interest capitalized.",
+                )
+
+        def payment_category():
+            for entry in scheduled_by_date.get(current, []):
+                if entry.missed:
+                    note = (f"Scheduled payment of ${_num(entry.amount):,.2f} "
+                            "missed (missed month).")
+                    if current in fee_by_date:
+                        note += " A missed-payment fee is assessed this month."
+                    elif current in waived_fee_dates:
+                        note += (" Missed-payment fee waived by one-time "
+                                 "payment(s) this month.")
+                    add_row("Missed Payment", note, payment=ZERO)
+                else:
+                    outstanding = run.total_outstanding
+                    actual = min(entry.amount, outstanding) if outstanding > 0 else ZERO
+                    apply_payment(actual, "Scheduled Payment", "scheduled",
+                                  scheduled_amount=entry.amount)
+            for payment in one_time_by_date.get(current, []):
+                apply_payment(money(payment.amount), "One-Time Payment", "one_time")
+
+        categories = {
+            "accrual": accrual_category,
+            "fee": fee_category,
+            "payment": payment_category,
+        }
+        for category in EVENT_ORDERS[config.event_order]:
+            categories[category]()
+
+        # Payoff is determined after all of the date's events.
+        if current >= config.funded_date and run.total_outstanding == 0 \
+                and run.total_amount_paid > 0:
+            run.paid_off = True
+            run.payoff_date = current
+            run.final_payment_amount = last_payment_today
+            add_row("Loan Payoff",
+                    "Principal, unpaid interest, and unpaid fees are all zero; "
+                    "loan paid off.")
+
+        run.balance_over_time.append({
+            "date": current.isoformat(),
+            "principal": _num(run.principal),
+            "unpaid_interest": _num(run.unpaid_interest),
+            "unpaid_fees": _num(run.unpaid_fees),
+            "total": _num(run.total_outstanding),
+        })
+        run.interest_series.append({
+            "date": current.isoformat(),
+            "accrued_cumulative": _num(run.total_interest_accrued),
+            "paid_cumulative": _num(run.total_interest_paid),
+        })
+
+        prev_date = current
+        if run.paid_off:
+            break
+        if len(run.ledger) >= EVENT_CAP:
+            run.warnings.append(
+                f"Simulation stopped at the {EVENT_CAP:,}-event cap before payoff."
+            )
+            break
+
+    return run
+
+
+# --------------------------------------------------------------------------
+# Term <-> payment solving
+# --------------------------------------------------------------------------
+
+def _estimate_payment(config: LoanConfig, term_months: int) -> Decimal:
+    """Nominal-amortization estimate, used only to bracket the binary search."""
+    payments_per_year = {
+        "weekly": 52, "biweekly": 26, "monthly": 12, "semi_monthly": 24,
+    }[config.payment_frequency]
+    n = max(1.0, term_months * payments_per_year / 12)
+    r = float(config.apr) / 100 / payments_per_year
+    principal = float(config.funded_amount)
+    if r <= 0:
+        estimate = principal / n
+    else:
+        estimate = principal * r / (1 - (1 + r) ** -n)
+    return Decimal(str(estimate))
+
+
+def _calculate_payment(config: LoanConfig) -> Decimal:
+    """Smallest cent payment (per scheduled payment; equal semi amounts)
+    that pays the loan off on or before funded_date + term months.
+
+    Binary search over cents, using the simulation engine itself, so
+    day-count, missed months, fees, forbearance, one-time payments and
+    capitalization are all honored.
+    """
+    term = config.projected_term_months
+    assert term is not None
+    target = add_months(config.funded_date, term)
+    semi = config.payment_frequency == "semi_monthly"
+
+    def pays_off_by_target(cents: int) -> bool:
+        amount = Decimal(cents) / Decimal(100)
+        if semi:
+            run = _run_simulation(config, None, amount, amount, target)
+        else:
+            run = _run_simulation(config, amount, None, None, target)
+        return run.paid_off and run.payoff_date is not None and run.payoff_date <= target
+
+    if pays_off_by_target(1):
+        return CENT
+    estimate_cents = max(100, math.ceil(float(_estimate_payment(config, term)) * 150))
+    hi = estimate_cents
+    # Generous cap: principal plus simple interest over the term, doubled,
+    # plus fees -- a payment above this cannot be the binding constraint
+    # unless no payment is scheduled before the target at all.
+    cap = int(float(config.funded_amount) * (1 + float(config.apr) / 100 * term / 12 + 1) * 200) + 100_00
+    while not pays_off_by_target(hi):
+        if hi >= cap:
+            raise ValueError(
+                "Cannot calculate a payment that pays off the loan by "
+                f"{target.isoformat()} (projected_term_months={term}); check "
+                "missed months / first payment date against the term."
+            )
+        hi = min(hi * 2, cap)
+    lo = 2
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if pays_off_by_target(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return Decimal(lo) / Decimal(100)
+
+
+# --------------------------------------------------------------------------
+# Public simulate()
+# --------------------------------------------------------------------------
+
+def simulate(config: LoanConfig) -> dict:
+    """Run a full simulation. Raises ValueError with '; '-joined messages
+    if the config is semantically invalid."""
+    errors, validation_warnings = validate_config(config)
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    semi = config.payment_frequency == "semi_monthly"
+    payment_amount: Decimal | None = None
+    semi_first: Decimal | None = None
+    semi_second: Decimal | None = None
+
+    if semi and config.semi_first_amount is not None:
+        semi_first = money(config.semi_first_amount)
+        semi_second = money(config.semi_second_amount)  # type: ignore[arg-type]
+        payment_source = "user"
+    elif not semi and config.payment_amount is not None:
+        payment_amount = money(config.payment_amount)
+        payment_source = "user"
+    else:
+        calculated = _calculate_payment(config)
+        if semi:
+            semi_first = semi_second = calculated
+        else:
+            payment_amount = calculated
+        payment_source = "calculated"
+
+    term_source = "user" if config.projected_term_months is not None else "calculated"
+    horizon = add_months(config.funded_date, HORIZON_MONTHS)
+    run = _run_simulation(config, payment_amount, semi_first, semi_second, horizon)
+
+    warnings: list[str] = []
+    for warning in validation_warnings + run.warnings:
+        if warning not in warnings:
+            warnings.append(warning)
+
+    # Negative-amortization style warning: regular payment vs. interest
+    # accruing over one payment period on the funded principal.
+    period_fraction = {
+        "weekly": Decimal(7) / Decimal("365.25"),
+        "biweekly": Decimal(14) / Decimal("365.25"),
+        "monthly": Decimal(1) / Decimal(12),
+        "semi_monthly": Decimal(1) / Decimal(24),
+    }[config.payment_frequency]
+    interest_per_period = money(
+        money(config.funded_amount) * config.apr / Decimal(100) * period_fraction
+    )
+    regular_payment = semi_first if semi else payment_amount
+    if regular_payment is not None and regular_payment <= interest_per_period:
+        warnings.append(
+            "Scheduled payment does not cover the interest accruing each "
+            "period on the initial principal (negative amortization risk); "
+            "the balance may not decline."
+        )
+
+    actual_term = (
+        months_between_ceil(config.funded_date, run.payoff_date)
+        if run.paid_off and run.payoff_date else None
+    )
+    if config.projected_term_months is not None:
+        projected_term = config.projected_term_months
+        projected_payoff = add_months(config.funded_date, projected_term)
+    elif run.paid_off and run.payoff_date:
+        projected_term = actual_term or 0
+        projected_payoff = run.payoff_date
+    else:
+        projected_term = HORIZON_MONTHS
+        projected_payoff = horizon
+
+    if not run.paid_off:
+        warnings.append(
+            "Loan is not paid off within the 50-year simulation horizon "
+            f"({horizon.isoformat()}); remaining balance is "
+            f"${_num(run.total_outstanding):,.2f}. The scheduled payment may "
+            "be too small to amortize the loan."
+        )
+
+    assumptions = _assumptions(config, payment_source, term_source)
+
+    summary = {
+        "funded_amount": _num(config.funded_amount),
+        "apr": float(config.apr),
+        "interest_type": config.interest_type,
+        "compounding_frequency": (
+            config.compounding_frequency if config.interest_type == "compound" else None
+        ),
+        "day_count": config.day_count,
+        "waterfall": config.waterfall,
+        "event_order": config.event_order,
+        "payment_frequency": config.payment_frequency,
+        "projected_term_months": projected_term,
+        "actual_term_months": actual_term,
+        "funded_date": config.funded_date.isoformat(),
+        "first_payment_date": config.first_payment_date.isoformat(),
+        "projected_payoff_date": projected_payoff.isoformat(),
+        "actual_payoff_date": run.payoff_date.isoformat() if run.payoff_date else None,
+        "paid_off": run.paid_off,
+        "payment_amount": _num(payment_amount) if payment_amount is not None else None,
+        "semi_first_amount": _num(semi_first) if semi_first is not None else None,
+        "semi_second_amount": _num(semi_second) if semi_second is not None else None,
+        "payment_amount_source": payment_source,
+        "term_source": term_source,
+        "final_payment_amount": (
+            _num(run.final_payment_amount)
+            if run.final_payment_amount is not None else None
+        ),
+        "total_principal_paid": _num(run.total_principal_paid),
+        "total_interest_paid": _num(run.total_interest_paid),
+        "total_fees_paid": _num(run.total_fees_paid),
+        "total_amount_paid": _num(run.total_amount_paid),
+        "total_interest_accrued": _num(run.total_interest_accrued),
+        "total_interest_capitalized": _num(run.total_interest_capitalized),
+        "total_fees_accrued": _num(run.total_fees_accrued),
+        "total_overpayment": _num(run.total_overpayment),
+        "remaining_principal": _num(run.principal),
+        "remaining_unpaid_interest": _num(run.unpaid_interest),
+        "remaining_unpaid_fees": _num(run.unpaid_fees),
+        "total_outstanding": _num(run.total_outstanding),
+    }
+
+    return {
+        "summary": summary,
+        "ledger": run.ledger,
+        "charts": {
+            "balance_over_time": run.balance_over_time,
+            "payment_history": run.payment_history,
+            "interest_accrued_vs_paid": run.interest_series,
+            "split": {
+                "principal": _num(run.total_principal_paid),
+                "interest": _num(run.total_interest_paid),
+                "fees": _num(run.total_fees_paid),
+            },
+            "projected_vs_actual": {
+                "projected_term_months": projected_term,
+                "actual_term_months": actual_term,
+                "projected_payoff_date": projected_payoff.isoformat(),
+                "actual_payoff_date": (
+                    run.payoff_date.isoformat() if run.payoff_date else None
+                ),
+            },
+        },
+        "warnings": warnings,
+        "assumptions": assumptions,
+    }
+
+
+def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> list[str]:
+    assumptions = [
+        f"Day-count convention: {config.day_count}. Interest = principal x "
+        "APR/100 x year fraction between consecutive event dates, rounded to "
+        "cents per accrual event.",
+        "Interest for a period is computed on the principal outstanding during "
+        "that period (end of the previous event date), regardless of the "
+        "same-day posting order.",
+        f"Same-day event order {config.event_order}: "
+        f"{EVENT_ORDER_DESCRIPTIONS[config.event_order]}. Interest accrual "
+        "and capitalization are one category (accrual posts before "
+        "capitalization, as separate ledger rows). Funding posts first on "
+        "its date.",
+        f"Payments are allocated via the {config.waterfall} waterfall "
+        "(I=unpaid interest, P=principal, F=unpaid fees), each category "
+        "capped at its balance.",
+        "A scheduled payment is adjusted down to the exact outstanding "
+        "balance when that is smaller (final-payment adjustment). A one-time "
+        "payment is applied in full; any excess is tracked as overpayment.",
+        "Payoff is checked after all events on a date are processed; the "
+        "schedule stops after payoff.",
+        "Simulation horizon is 50 years from the funded date.",
+    ]
+    if config.interest_type == "simple":
+        assumptions.append(
+            "Simple interest accrues on principal only, with no periodic "
+            "capitalization."
+        )
+        if config.unpaid_interest_treatment == "capitalize":
+            assumptions.append(
+                "If a payment is smaller than the unpaid interest outstanding "
+                "before it, the remaining unpaid interest is capitalized "
+                "immediately after that payment."
+            )
+        else:
+            assumptions.append(
+                "Unpaid interest is kept outstanding (not capitalized) after "
+                "an insufficient payment."
+            )
+    else:
+        assumptions.append(
+            f"Compound interest: all unpaid interest is capitalized "
+            f"{config.compounding_frequency}, first on the first payment/due "
+            "date and then at that frequency, including during missed-payment "
+            "months and forbearance. Capitalized interest becomes principal "
+            "and itself accrues interest."
+        )
+    if config.forbearance_periods:
+        assumptions.append(
+            "Forbearance: no interest accrues from the start date through the "
+            "end date inclusive; accrual resumes the day after the end date. "
+            "Scheduled payments continue during forbearance unless the month "
+            "is also a missed month."
+        )
+    if config.missed_months:
+        assumptions.append(
+            "Missed months skip all scheduled payments in that calendar "
+            "month; the schedule extends until payoff or the horizon."
+        )
+        if config.missed_payment_fee > 0:
+            assumptions.append(
+                "The missed-payment fee is assessed once per calendar month "
+                "with missed scheduled payments, on the first missed payment "
+                "date that month. It is waived if one-time payments in that "
+                "month total at least that month's scheduled obligation; a "
+                "partial one-time payment does not waive it."
+            )
+    if payment_source == "calculated":
+        assumptions.append(
+            "Payment amount was calculated (binary search over cents using "
+            "this engine) as the smallest scheduled payment that pays the "
+            "loan off on or before funded_date + projected_term_months."
+            + (" Semi-monthly amounts are equal." if config.payment_frequency == "semi_monthly" else "")
+        )
+    if term_source == "calculated":
+        assumptions.append(
+            "Term was calculated from the simulation (actual payoff); the "
+            "projected payoff equals the actual payoff."
+        )
+    if config.payment_frequency == "monthly":
+        assumptions.append(
+            "Monthly schedule: first payment on first_payment_date, "
+            "subsequent payments on billing_day clamped to month end."
+        )
+    elif config.payment_frequency == "semi_monthly":
+        assumptions.append(
+            "Semi-monthly schedule: both selected days clamped to month end "
+            "each month, amounts mapped to their respective days; clamped "
+            "duplicate dates merge into one payment with amounts summed."
+        )
+    return assumptions

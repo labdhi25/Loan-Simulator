@@ -1,1 +1,256 @@
-# Loan-Simulator
+# Loan Simulator
+
+A flexible loan simulation platform that models the complete financial lifecycle
+of a loan — from funding to payoff — including interest accrual and
+capitalization, missed payments and fees, one-time additional payments, and
+non-interest-accrual (forbearance) periods. Every financial event is recorded
+in a chronological, auditable ledger.
+
+Built as a product + engineering portfolio project: the interesting problem in
+lending software is not the amortization formula, it's the *rules* — how
+interest accrues, when it capitalizes, how a payment is allocated, and what
+happens when several of those events land on the same date. This simulator
+makes all of those rules configurable and shows their effect transaction by
+transaction.
+
+## Screenshots
+
+Sample scenario used below: $25,000 funded Jan 1, 2026 at 8.99% APR, simple
+interest, Actual/365.25, monthly payments over a 60-month term, with a missed
+payment in August 2026 ($25 fee), a $1,000 one-time payment in June 2026, and
+a March–May 2026 forbearance period. Calculated payment: $497.97/month.
+
+![Configuration form: general interest settings, loan details, and payment/term calculation mode](docs/screenshots/configuration.svg)
+*Configuration — interest methodology, day-count, waterfall, event order, and
+loan terms, with user-entered vs. calculated values clearly badged.*
+
+![Dashboard summary cards and breakdown for the sample scenario](docs/screenshots/dashboard.svg)
+*Dashboard — payment, total interest, total paid, payoff date, and actual vs.
+projected term, with the full breakdown below.*
+
+![Interactive charts: outstanding balance over time and principal/interest/fees split](docs/screenshots/charts.svg)
+*Charts — balance over time (with tooltip), payment split, payment history,
+balance composition, interest accrued vs. paid, and projected vs. actual term.*
+
+![Chronological event ledger with balances after every event](docs/screenshots/ledger.svg)
+*Event ledger — every accrual, payment, fee, and forbearance event as its own
+row, searchable and filterable, with balances after each event.*
+
+## Features
+
+- **Simple and compound interest**, with compounding frequencies from daily to
+  annually (first capitalization on the first billing/due date, continuing
+  through missed payments and forbearance).
+- **Five day-count conventions**: 30/360, Actual/365, Actual/360,
+  Actual/Actual, and Actual/365.25 (default).
+- **Configurable payment allocation waterfalls** — all six orderings of
+  Interest / Principal / Fees.
+- **Configurable same-date event processing order** — all six orderings of
+  interest accrual & capitalization, fee accrual, and payment application.
+  Accrual and capitalization are always separate ledger entries.
+- **Payment frequencies**: weekly, bi-weekly, monthly, and semi-monthly
+  (two independently configured days and amounts). Billing days are clamped
+  to month end (e.g. the 31st becomes Feb 28/29).
+- **Payment amount ⇄ payoff term**: enter either one and the other is
+  calculated; enter both and the payment amount wins, with the final payment
+  adjusted to the exact outstanding balance.
+- **Missed-payment months** (all scheduled payments that month are skipped
+  and the schedule extends), with a **missed-payment fee assessed at most
+  once per calendar month** and waived when aggregated one-time payments in
+  that month fully cover the month's scheduled obligation.
+- **One-time additional payments**, applied through the configured waterfall,
+  with overpayments flagged as unapplied amounts and early payoff ending the
+  schedule.
+- **Forbearance periods**: no new interest accrues; optional capitalization
+  of unpaid interest at the end (all outstanding, or only interest accrued
+  during the period).
+- **Simple-interest unpaid-interest treatment**: keep unpaid interest
+  outstanding, or capitalize it when a payment doesn't cover accrued interest.
+- **Dashboard** with summary metrics, six interactive charts (balance over
+  time, principal/interest/fees split, payment history, balance composition,
+  interest accrued vs. paid, projected vs. actual term), and a searchable,
+  paginated **event ledger** showing balances after every event.
+- **Exports**: CSV, Excel, and PDF reports containing the loan parameters,
+  configuration, assumptions, summary metrics, and the complete ledger.
+- **Deterministic**: identical inputs always produce identical results. A
+  50-year simulation horizon caps runaway scenarios, with a clear warning if
+  the loan does not pay off.
+
+## Architecture
+
+```
+loan-simulator/
+├── backend/            Python + FastAPI — all financial calculations
+│   ├── app/
+│   │   ├── engine.py   Chronological event engine (framework-independent)
+│   │   ├── daycount.py Day-count conventions
+│   │   ├── schedule.py Payment/capitalization schedule generation
+│   │   ├── models.py   Pydantic request/response models
+│   │   ├── exporters.py CSV / Excel / PDF report generation
+│   │   └── main.py     FastAPI routes
+│   └── tests/          pytest suite for the engine and API
+├── frontend/           React + TypeScript + Vite — UI and visualization only
+├── docs/PRD.md         Product requirements document (condensed)
+└── docker-compose.yml
+```
+
+The Python calculation engine is the single source of truth for all financial
+math (using `Decimal` for money). It is independent of FastAPI — it accepts a
+structured loan configuration and returns the summary, complete event ledger,
+and chart-ready datasets — so it can be unit-tested directly and reused
+elsewhere. The React frontend never calculates interest, allocations, or
+balances; it renders what the backend returns.
+
+### API
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /api/loan/simulate` | Run a simulation; returns summary, ledger, chart data, warnings, assumptions |
+| `POST /api/loan/validate` | Validate a configuration; returns errors and warnings |
+| `POST /api/loan/scenarios` | Save a scenario (in-memory) and return its id + result |
+| `GET /api/loan/scenarios/{id}` | Retrieve a saved scenario |
+| `GET /api/loan/scenarios/{id}/export?format=csv\|xlsx\|pdf` | Download a report |
+| `GET /api/health` | Health check |
+
+Saved scenarios are stored in memory only and are lost when the backend
+restarts — acceptable for a simulator/demo; a database would be the next step
+for a production deployment.
+
+## Running locally
+
+### Prerequisites
+
+- **Python 3.11+** (developed and tested on 3.12) — check with `python3 --version`
+- **Node.js 20+ and npm** (developed on Node 24) — check with `node --version`
+- **Git**
+- Or, for the container route: **Docker** with the Compose plugin
+
+### 1. Clone
+
+```bash
+git clone https://github.com/labdhi25/Loan-Simulator.git
+cd Loan-Simulator
+```
+
+### 2. Backend (terminal 1)
+
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+The API is now at <http://localhost:8000>, interactive API docs at
+<http://localhost:8000/docs>, and a health check at
+<http://localhost:8000/api/health>. Leave this terminal running.
+
+### 3. Frontend (terminal 2)
+
+```bash
+cd Loan-Simulator/frontend   # from the repo root: cd frontend
+npm install
+npm run dev
+```
+
+Open <http://localhost:5173>. The frontend talks to the backend at
+`http://localhost:8000` by default; to point it elsewhere, copy
+`frontend/.env.example` to `frontend/.env` and set `VITE_API_URL`, then
+restart `npm run dev` (Vite reads env vars at startup; for a production
+build they are baked in at build time).
+
+### Docker alternative
+
+From the repo root, with Docker running:
+
+```bash
+docker compose up --build
+```
+
+Frontend on <http://localhost:5173>, backend on <http://localhost:8000>.
+Stop with `Ctrl+C`, then `docker compose down`.
+
+### Troubleshooting
+
+- **Port already in use** (`Address already in use` / `Port 5173 is already
+  in use`): something else is on 8000 or 5173. Either stop it, or run on
+  another port — backend: `uvicorn app.main:app --reload --port 8001` (and
+  set `VITE_API_URL=http://localhost:8001` for the frontend); frontend:
+  `npm run dev -- --port 5174` (note: the backend's CORS allowlist covers
+  `localhost:5173`/`127.0.0.1:5173`, so a different frontend port will be
+  blocked by CORS unless you add it in `backend/app/main.py`).
+- **"Backend unreachable" / CORS errors in the browser console:** make sure
+  the backend terminal is still running and <http://localhost:8000/api/health>
+  returns `{"status":"ok"}`; confirm `VITE_API_URL` matches the backend's
+  actual address and restart the frontend after changing it; use
+  `http://localhost:5173` (not a LAN IP or a different host) unless you extend
+  the CORS allowlist.
+- **`pip install` fails / wrong Python:** activate the venv first
+  (`source .venv/bin/activate` — your prompt should show `(.venv)`), and
+  check `python --version` is 3.11+.
+- **Blank page after `npm run build`:** the build output in `frontend/dist/`
+  must be served over HTTP (e.g. `npm run preview`), not opened as a
+  `file://` page, and the backend must still be running for simulations.
+
+## Testing
+
+```bash
+cd backend
+source .venv/bin/activate
+python -m pytest -q
+```
+
+The suite covers day-count conventions, all six waterfalls and event orders,
+simple vs. compound capitalization (including during missed payments and
+forbearance), missed-fee once-per-month and waiver aggregation, one-time
+payments and overpayments, forbearance rules, all payment frequencies
+including semi-monthly, term ⇄ payment calculation, final-payment
+adjustment, ledger balance consistency, determinism, and API smoke tests
+including all three export formats.
+
+Frontend type-check + production build:
+
+```bash
+cd frontend
+npm run build
+```
+
+CI (GitHub Actions) runs both on every push and pull request.
+
+## Deployment note
+
+There is no hosted live demo: GitHub Pages can serve the static React
+frontend but **cannot run the Python backend**, and this app deliberately
+keeps all calculations server-side. The screenshots above show the running
+app; to try it, follow the local setup (or Docker) instructions above. The
+included Dockerfiles / `docker-compose.yml` are the starting point if a
+hosted deployment is ever wanted.
+
+## Key assumptions
+
+- Interest accrues between consecutive event dates on the outstanding
+  principal (which includes previously capitalized interest) and is rounded
+  to cents at each accrual event.
+- For compound loans, the first capitalization occurs on the first
+  payment/due date; subsequent capitalizations follow the selected frequency.
+- Monthly payments fall on the billing day (clamped to month end) after the
+  first payment date; semi-monthly payments fall on the two selected days.
+- When the payoff term is given, the required payment is solved against the
+  engine itself (so day-count, fees, missed months, and forbearance are all
+  reflected), targeting payoff by `funded_date + term`.
+- A missed-payment fee is assessed on the first missed payment date of the
+  month, subject to the once-per-month and one-time-payment waiver rules.
+- Scheduled payments continue during forbearance unless those months are
+  also marked as missed.
+- Simulation horizon is capped at 50 years; loans that don't amortize return
+  remaining balances with a warning instead of running forever.
+
+See [docs/PRD.md](docs/PRD.md) for the full requirements this was built from.
+
+## What I'd build next
+
+- Persisted scenarios with shareable links and side-by-side scenario comparison
+- Refinance break-even and affordability (payment-to-income) analysis
+- Effective-APR calculation including origination fees/points
+- Authentication and saved borrower profiles for a servicing-team workflow
