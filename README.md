@@ -18,9 +18,11 @@ transaction.
 Sample scenario used below: $25,000 funded Jan 1, 2026 at 8.99% APR, simple
 interest, Actual/365.25, monthly payments over a 60-month term, with a missed
 payment in August 2026 ($25 fee), a $1,000 one-time payment in June 2026, and
-a March–May 2026 forbearance period. Calculated payment: $497.97/month;
-total interest $5,355.23; payoff Jan 1, 2031. Interest accrues daily, so
-the ledger has 1,801 events, including 1,734 daily accrual rows.
+a March–May 2026 forbearance period. Calculated (baseline) payment:
+$518.73/month; total interest $5,056.53; projected payoff Jan 1, 2031
+(60 months), actual payoff Nov 1, 2030 (58 months) — the forbearance and
+one-time payment outweigh the missed month. Interest accrues daily, so
+the ledger has 1,738 events, including 1,673 daily accrual rows.
 
 ![Configuration form: general interest settings, loan details, and payment/term calculation mode](docs/screenshots/configuration.svg)
 *Configuration — interest methodology, day-count, waterfall, event order, and
@@ -48,9 +50,9 @@ each event.*
   (principal at start of day × APR × the day-count year fraction for that
   single day, rounded to cents per day). No accrual on forbearance days.
 - **Simple and compound interest**, with compounding frequencies from daily to
-  annually (first capitalization on the first billing/due date, continuing
-  through missed payments and forbearance). Daily accruals accumulate as
-  unpaid interest until capitalized.
+  annually (first capitalization on the first billing date after funding,
+  continuing through missed payments and forbearance). Daily accruals
+  accumulate as unpaid interest until capitalized.
 - **Five day-count conventions**: 30/360, Actual/365, Actual/360,
   Actual/Actual, and Actual/365.25 (default).
 - **Configurable payment allocation waterfalls** — all six orderings of
@@ -59,11 +61,18 @@ each event.*
   interest accrual & capitalization, fee accrual, and payment application.
   Accrual and capitalization are always separate ledger entries.
 - **Payment frequencies**: weekly, bi-weekly, monthly, and semi-monthly
-  (two independently configured days and amounts). Billing days are clamped
-  to month end (e.g. the 31st becomes Feb 28/29).
+  (two independently configured days and amounts). Scheduled payments start
+  on the first payment date and continue by frequency — monthly payments
+  stay on the first payment date's day-of-month, clamped to month end
+  (Jan 31 → Feb 28/29 → Mar 31). The billing/statement day never sets
+  payment dates.
 - **Payment amount ⇄ payoff term**: choose one of two modes — calculate
-  the payment from the term, or calculate the term from the payment. The
-  final payment is adjusted to the exact outstanding balance.
+  the payment from the term, or calculate the term from the payment.
+  Projected payment/term are defined on the **baseline loan** (no missed
+  months, one-time payments, or forbearance); those events are then
+  applied on top, so missed payments/forbearance extend the actual term
+  beyond projected and one-time payments shorten it. The final payment
+  is adjusted to the exact outstanding balance.
 - **Missed-payment months** (all scheduled payments that month are skipped
   and the schedule extends), with a **missed-payment fee assessed at most
   once per calendar month** and waived when aggregated one-time payments in
@@ -279,13 +288,21 @@ hosted deployment is ever wanted.
   fraction for that single day, rounded to cents per day. Days with a
   zero year fraction (some 30/360 days) and forbearance days have no
   accrual row. A payment reduces accrual from the following day.
-- For compound loans, the first capitalization occurs on the first
-  payment/due date; subsequent capitalizations follow the selected frequency.
-- Monthly payments fall on the billing day (clamped to month end) after the
-  first payment date; semi-monthly payments fall on the two selected days.
-- When the payoff term is given, the required payment is solved against the
-  engine itself (so day-count, fees, missed months, and forbearance are all
-  reflected), targeting payoff by `funded_date + term`.
+- For compound loans, the first capitalization occurs on the first billing
+  date after the funded date (billing day clamped to month end);
+  subsequent capitalizations follow the selected frequency.
+- Scheduled payments start on the first payment date and continue by
+  payment frequency: weekly +7 days, bi-weekly +14 days, monthly on the
+  first payment date's day-of-month (clamped to month end, no drift),
+  semi-monthly on the two selected days. The billing/statement day does
+  not set payment dates.
+- Projected payment/term use baseline semantics: when the payoff term is
+  given, the required payment is solved against the engine itself on the
+  baseline loan (same terms, but no missed months, one-time payments, or
+  forbearance), targeting payoff by `funded_date + term`; when the payment
+  is given, the projected term/payoff are the baseline payoff. Actual
+  term/payoff always reflect the optional events, so they differ from
+  projected whenever events move the payoff.
 - A missed-payment fee is assessed on the first missed payment date of the
   month, subject to the once-per-month and one-time-payment waiver rules.
 - Scheduled payments continue during forbearance unless those months are

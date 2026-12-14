@@ -280,13 +280,36 @@ def test_biweekly_schedule():
     assert scheduled_dates(result)[:3] == ["2025-02-03", "2025-02-17", "2025-03-03"]
 
 
-def test_monthly_billing_day_clamp_leap_and_non_leap():
+def test_monthly_schedule_anchored_on_first_payment_date_not_billing_day():
+    # Billing day is 1, but payments stay on the 15th (first payment date).
+    result = run(first_payment_date="2025-01-15", billing_day=1,
+                 projected_term_months=None, payment_amount=600)
+    assert scheduled_dates(result)[:4] == [
+        "2025-01-15", "2025-02-15", "2025-03-15", "2025-04-15"]
+
+
+def test_monthly_anchor_day_clamp_leap_and_non_leap():
     leap = run(funded_date="2024-01-01", first_payment_date="2024-01-31",
-               billing_day=31, projected_term_months=None, payment_amount=600)
+               billing_day=1, projected_term_months=None, payment_amount=600)
     assert scheduled_dates(leap)[:3] == ["2024-01-31", "2024-02-29", "2024-03-31"]
-    non_leap = run(first_payment_date="2025-01-31", billing_day=31,
+    non_leap = run(first_payment_date="2025-01-31", billing_day=1,
                    projected_term_months=None, payment_amount=600)
     assert scheduled_dates(non_leap)[:3] == ["2025-01-31", "2025-02-28", "2025-03-31"]
+
+
+def test_compound_first_capitalization_on_first_billing_date_after_funding():
+    result = run(interest_type="compound", compounding_frequency="monthly",
+                 billing_day=10, first_payment_date="2025-02-15",
+                 projected_term_months=None, payment_amount=600)
+    cap_dates = [r["date"] for r in rows(result, "Interest Capitalization")]
+    assert cap_dates[:3] == ["2025-01-10", "2025-02-10", "2025-03-10"]
+    # Billing day on/before the funded day rolls to the next month.
+    rolled = run(interest_type="compound", compounding_frequency="monthly",
+                 funded_date="2025-01-15", billing_day=10,
+                 first_payment_date="2025-02-15",
+                 projected_term_months=None, payment_amount=600)
+    rolled_dates = [r["date"] for r in rows(rolled, "Interest Capitalization")]
+    assert rolled_dates[:2] == ["2025-02-10", "2025-03-10"]
 
 
 def test_semi_monthly_schedule_and_amounts():
@@ -554,3 +577,42 @@ def test_chart_series_downsampled_but_ledger_complete():
     assert len(sampled) <= 2001
     assert sampled[0] is points[0] and sampled[-1] is points[-1]
     assert _downsample(points[:100]) == points[:100]
+
+
+# ------------------------------------------- baseline projected vs actual
+
+def test_term_entered_missed_months_extend_actual_beyond_projected():
+    baseline = run()
+    missed = run(missed_months=[{"month": 6, "year": 2025},
+                                {"month": 7, "year": 2025}],
+                 missed_payment_fee=25)
+    # Calculated payment is the baseline payment, not inflated to absorb
+    # the missed months.
+    assert missed["summary"]["payment_amount"] == \
+        baseline["summary"]["payment_amount"]
+    assert missed["summary"]["projected_term_months"] == 60
+    assert missed["summary"]["actual_term_months"] > 60
+    assert missed["summary"]["actual_payoff_date"] > \
+        missed["summary"]["projected_payoff_date"]
+
+
+def test_term_entered_one_time_payment_shortens_actual():
+    result = run(one_time_payments=[{"date": "2025-06-01", "amount": 5000}])
+    assert result["summary"]["projected_term_months"] == 60
+    assert result["summary"]["actual_term_months"] < 60
+    assert result["summary"]["actual_payoff_date"] < \
+        result["summary"]["projected_payoff_date"]
+
+
+def test_payment_entered_missed_months_projected_is_baseline():
+    baseline = run(projected_term_months=None, payment_amount=520)
+    missed = run(projected_term_months=None, payment_amount=520,
+                 missed_months=[{"month": 6, "year": 2025},
+                                {"month": 7, "year": 2025}],
+                 missed_payment_fee=25)
+    assert missed["summary"]["projected_term_months"] == \
+        baseline["summary"]["actual_term_months"]
+    assert missed["summary"]["projected_payoff_date"] == \
+        baseline["summary"]["actual_payoff_date"]
+    assert missed["summary"]["actual_term_months"] > \
+        missed["summary"]["projected_term_months"]

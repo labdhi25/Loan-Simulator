@@ -42,7 +42,8 @@ Simple (default) or Compound.
 - **Compound:** daily interest accrues on the interest-bearing balance
   including previously capitalized interest, accumulating as unpaid
   interest until capitalization follows the selected compounding
-  frequency, first occurring on the first billing/due date.
+  frequency, first occurring on the first billing date after the
+  funded date (billing day clamped to month end).
 
 ### 2.2 Compounding frequency (compound only)
 Daily, Weekly, Bi-weekly, Monthly (default), Quarterly, Annually.
@@ -91,8 +92,10 @@ payments do not waive. Independent ledger event, following the event order.
 ## 3. Loan-specific inputs (mandatory unless noted)
 
 - **Funded amount** > 0, decimals supported.
-- **Billing / monthly due day** 1–31, clamped to the last day of shorter
-  months (31 → Feb 28/29).
+- **Billing / statement day** 1–31, clamped to the last day of shorter
+  months (31 → Feb 28/29). It does **not** set payment dates; for compound
+  interest the first capitalization falls on the first billing date after
+  the funded date.
 - **Funded date** — principal established.
 - **APR** > 0 and < 100%, decimals supported.
 - **Projected payoff term** (months) and **payment amount** are
@@ -102,10 +105,20 @@ payments do not waive. Independent ledger event, following the event order.
   calculated). There is no "both entered" mode. The final payment is
   adjusted to the exact outstanding amount. The UI clearly distinguishes
   entered vs. calculated values.
-- **Payment frequency:** Weekly (every 7 days), Bi-weekly (every 14 days),
-  Monthly, Semi-monthly (two user-selected days and two independently
-  configurable amounts; duplicate days not permitted; month-end clamping;
-  first payment date consistent with the semi-monthly schedule).
+  **Baseline semantics:** the calculated payment (from term) and the
+  projected term/payoff (from payment) are defined on the baseline loan
+  without optional events (no missed months, one-time payments, or
+  forbearance). Events are applied on top of that payment in the actual
+  simulation, so missed payments/forbearance extend the actual term
+  beyond projected and one-time payments shorten it. Actual term/payoff
+  always come from the simulation with events.
+- **Payment frequency:** Weekly (every 7 days from the first payment
+  date), Bi-weekly (every 14 days), Monthly (same day-of-month as the
+  first payment date, clamped to month end with no drift — Jan 31 →
+  Feb 28/29 → Mar 31; never the billing day), Semi-monthly (two
+  user-selected days and two independently configurable amounts;
+  duplicate days not permitted; month-end clamping; first payment date
+  consistent with the semi-monthly schedule).
 - **First payment date** ≥ funded date; interest accrues daily from the
   day after funding (including before the first payment); subsequent
   payment dates follow the frequency/calendar rules.

@@ -41,3 +41,14 @@ docker run -p 8000:8000 loan-simulator-backend
 - `GET /api/loan/scenarios/{id}` → `{id, config, result}` (404 if unknown)
 - `GET /api/loan/scenarios/{id}/export?format=csv|xlsx|pdf` — file download
   with parameters, assumptions, summary, and the full ledger
+
+## Scheduling & projected vs actual
+
+Scheduled payments start on `first_payment_date` and continue by payment
+frequency (monthly = same day-of-month as the first payment date, clamped
+to month end). `billing_day` is the billing/statement day: it does not set
+payment dates; for compound interest the first capitalization falls on
+the first billing date after the funded date. Projected payment/term are
+defined on the baseline loan (no missed months, one-time payments, or
+forbearance); actual term/payoff reflect those events, so missed
+payments extend the actual term beyond projected.

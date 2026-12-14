@@ -363,9 +363,15 @@ export default function App() {
             <input id="funded_date" type="date" value={form.funded_date}
               onChange={(e) => set('funded_date', e.target.value)} />
           </label>
-          <label htmlFor="billing_day">Billing day (1–31)
+          <label htmlFor="billing_day">Billing / statement day (1–31)
             <input id="billing_day" type="number" min="1" max="31" step="1" value={form.billing_day}
               onChange={(e) => set('billing_day', e.target.value)} />
+            <span className="field-help">
+              Billing day does not set payment dates — scheduled payments
+              start on the first payment date and follow the payment
+              frequency. For compound interest, the first capitalization
+              falls on the first billing date after funding.
+            </span>
           </label>
           <label htmlFor="first_payment_date">First payment date
             <input id="first_payment_date" type="date" value={form.first_payment_date}

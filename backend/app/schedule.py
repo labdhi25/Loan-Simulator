@@ -37,8 +37,10 @@ def generate_schedule(
 
     - weekly: every 7 days from first_payment_date
     - biweekly: every 14 days from first_payment_date
-    - monthly: first payment on first_payment_date, subsequent payments on
-      billing_day clamped to month end
+    - monthly: on first_payment_date, then monthly on the same
+      day-of-month as first_payment_date (anchor day preserved, clamped
+      to month end, e.g. Jan 31 -> Feb 28/29 -> Mar 31). The billing
+      day never determines payment dates.
     - semi_monthly: both selected days clamped each month, amounts mapped
       to their respective days, only dates >= first_payment_date; clamped
       duplicate dates in a month merge (amounts summed) with a warning
@@ -58,16 +60,15 @@ def generate_schedule(
             current += step
     elif config.payment_frequency == "monthly":
         assert payment_amount is not None
-        if first <= horizon:
-            raw.append((first, payment_amount))
-        k = 1
+        k = 0
         while True:
-            anchor = add_months(date(first.year, first.month, 1), k)
-            due = clamp_day(anchor.year, anchor.month, config.billing_day)
+            # Anchor on the first payment date's day-of-month; add_months
+            # clamps to month end without drift (Jan 31 -> Feb 28/29 ->
+            # Mar 31). billing_day plays no role in payment dates.
+            due = add_months(first, k)
             if due > horizon:
                 break
-            if due > first:
-                raw.append((due, payment_amount))
+            raw.append((due, payment_amount))
             k += 1
     elif config.payment_frequency == "semi_monthly":
         assert semi_first_amount is not None and semi_second_amount is not None
@@ -112,14 +113,19 @@ def capitalization_dates(
 ) -> list[date]:
     """Compound-interest capitalization dates through `horizon`.
 
-    The first capitalization is on the first payment/due date; subsequent
+    The first capitalization is on the first billing date after the
+    funded date (billing_day clamped to month end); subsequent
     capitalizations follow the compounding frequency from that anchor.
     Monthly/quarterly/annually steps are computed from the anchor day
-    (clamped to month end, no drift).
+    (clamped to month end, no drift). Payment dates are unrelated:
+    scheduled payments follow first_payment_date + payment frequency.
     """
     if config.interest_type != "compound" or config.compounding_frequency is None:
         return []
-    first = config.first_payment_date
+    funded = config.funded_date
+    first = clamp_day(funded.year, funded.month, config.billing_day)
+    if first <= funded:
+        first = add_months(first, 1)
     if first > horizon:
         return []
     freq = config.compounding_frequency

@@ -662,26 +662,43 @@ def _estimate_payment(config: LoanConfig, term_months: int) -> Decimal:
     return Decimal(str(estimate))
 
 
+def _baseline_config(config: LoanConfig) -> LoanConfig:
+    """The loan without optional events: no missed months, no one-time
+    payments, no forbearance. Projected term/payment are defined on this
+    baseline; the actual simulation applies the events on top, so missed
+    payments/forbearance extend the actual term beyond the projected
+    term and one-time payments shorten it."""
+    return config.model_copy(update={
+        "missed_months": [],
+        "one_time_payments": [],
+        "forbearance_periods": [],
+    })
+
+
 def _calculate_payment(config: LoanConfig) -> Decimal:
     """Smallest cent payment (per scheduled payment; equal semi amounts)
-    that pays the loan off on or before funded_date + term months.
+    that pays the BASELINE loan (no missed months, one-time payments, or
+    forbearance) off on or before funded_date + term months.
 
     Binary search over cents, using the simulation engine itself, so
-    day-count, missed months, fees, forbearance, one-time payments and
-    capitalization are all honored.
+    day-count, interest type, waterfall, event order and capitalization
+    are honored. Optional events are deliberately excluded: the payment
+    is the standard payment for the entered term, and events then move
+    the actual payoff earlier or later than projected.
     """
     term = config.projected_term_months
     assert term is not None
     target = add_months(config.funded_date, term)
     semi = config.payment_frequency == "semi_monthly"
+    baseline = _baseline_config(config)
 
     def pays_off_by_target(cents: int) -> bool:
         amount = Decimal(cents) / Decimal(100)
         if semi:
-            run = _run_simulation(config, None, amount, amount, target,
+            run = _run_simulation(baseline, None, amount, amount, target,
                                   lightweight=True)
         else:
-            run = _run_simulation(config, amount, None, None, target,
+            run = _run_simulation(baseline, amount, None, None, target,
                                   lightweight=True)
         return run.paid_off and run.payoff_date is not None and run.payoff_date <= target
 
@@ -698,7 +715,7 @@ def _calculate_payment(config: LoanConfig) -> Decimal:
             raise ValueError(
                 "Cannot calculate a payment that pays off the loan by "
                 f"{target.isoformat()} (projected_term_months={term}); check "
-                "missed months / first payment date against the term."
+                "the first payment date against the term."
             )
         hi = min(hi * 2, cap)
     lo = 2
@@ -789,12 +806,22 @@ def simulate(config: LoanConfig) -> dict:
     if config.projected_term_months is not None:
         projected_term = config.projected_term_months
         projected_payoff = add_months(config.funded_date, projected_term)
-    elif run.paid_off and run.payoff_date:
-        projected_term = actual_term or 0
-        projected_payoff = run.payoff_date
     else:
-        projected_term = HORIZON_MONTHS
-        projected_payoff = horizon
+        # Payment entered: projected term/payoff come from the baseline
+        # loan (same payment, no optional events), so missed payments or
+        # forbearance make the actual term longer than projected and
+        # one-time payments make it shorter.
+        baseline_run = _run_simulation(
+            _baseline_config(config), payment_amount, semi_first,
+            semi_second, horizon, lightweight=True,
+        )
+        if baseline_run.paid_off and baseline_run.payoff_date:
+            projected_term = months_between_ceil(
+                config.funded_date, baseline_run.payoff_date)
+            projected_payoff = baseline_run.payoff_date
+        else:
+            projected_term = HORIZON_MONTHS
+            projected_payoff = horizon
 
     if not run.paid_off:
         warnings.append(
@@ -920,10 +947,10 @@ def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> l
         assumptions.append(
             f"Compound interest: interest accrues daily and all unpaid "
             f"interest is capitalized {config.compounding_frequency}, first "
-            "on the first payment/due "
-            "date and then at that frequency, including during missed-payment "
-            "months and forbearance. Capitalized interest becomes principal "
-            "and itself accrues interest."
+            "on the first billing date after the funded date (billing day "
+            "clamped to month end) and then at that frequency, including "
+            "during missed-payment months and forbearance. Capitalized "
+            "interest becomes principal and itself accrues interest."
         )
     if config.forbearance_periods:
         assumptions.append(
@@ -951,20 +978,29 @@ def _assumptions(config: LoanConfig, payment_source: str, term_source: str) -> l
         assumptions.append(
             "Payment amount was calculated (binary search over cents using "
             "this engine) as the smallest scheduled payment that pays the "
-            "loan off on or before funded_date + projected_term_months."
+            "baseline loan -- without missed months, one-time payments, or "
+            "forbearance -- off on or before funded_date + "
+            "projected_term_months. Optional events are then applied on "
+            "top of that payment, so they move the actual payoff earlier "
+            "or later than the projected payoff."
             + (" Semi-monthly amounts are equal." if config.payment_frequency == "semi_monthly" else "")
         )
     if term_source == "calculated":
         assumptions.append(
-            "Term was calculated from the simulation (actual payoff); the "
-            "projected payoff equals the actual payoff."
+            "Projected term/payoff were calculated from the baseline loan "
+            "(entered payment, without missed months, one-time payments, "
+            "or forbearance); the actual term/payoff reflect those events, "
+            "so actual can be longer (missed/forbearance) or shorter "
+            "(one-time payments) than projected."
         )
-    if config.payment_frequency == "monthly":
-        assumptions.append(
-            "Monthly schedule: first payment on first_payment_date, "
-            "subsequent payments on billing_day clamped to month end."
-        )
-    elif config.payment_frequency == "semi_monthly":
+    assumptions.append(
+        "Scheduled payments start on first_payment_date and continue by "
+        "payment frequency (weekly +7 days, bi-weekly +14 days, monthly "
+        "on the first payment date's day-of-month clamped to month end, "
+        "semi-monthly on its two selected days). The billing day is the "
+        "billing/statement day and does not set payment dates."
+    )
+    if config.payment_frequency == "semi_monthly":
         assumptions.append(
             "Semi-monthly schedule: both selected days clamped to month end "
             "each month, amounts mapped to their respective days; clamped "

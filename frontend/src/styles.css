@@ -150,3 +150,5 @@ input[readonly] { background: #f2f6f9; color: var(--navy); font-weight: 600; }
   .panel { padding: 16px; }
   .card-value { font-size: 1.2rem; }
 }
+
+.field-help { font-size: 0.78rem; font-weight: 400; color: var(--muted); line-height: 1.4; }
