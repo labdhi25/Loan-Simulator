@@ -216,7 +216,9 @@ cd frontend
 npm run build
 ```
 
-CI (GitHub Actions) runs both on every push and pull request.
+A GitHub Actions workflow that runs both is ready to add at
+`.github/workflows/ci.yml` (pytest on Python 3.12 + frontend build on
+Node 20, on every push and pull request).
 
 ## Deployment note
 
